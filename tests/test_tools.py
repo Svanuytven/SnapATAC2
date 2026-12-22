@@ -573,3 +573,72 @@ def test_pseudobulk_coverage_group_track_covers_every_cell(tmp_path):
     # and two for each one-cell replicate.
     assert total(files["G"]) == 16
     assert total(files["G.S1"]) == 4
+
+def test_read_coverage_region_matches_a_count_from_fragments(tmp_path):
+    """A stored track must answer a region query with the same counts.
+
+    This is the point of storing coverage: `get_coverage` reads every fragment
+    of the dataset for each query, while the track reads only the region.
+    """
+    data = _pseudobulk_fragments(tmp_path)
+    snap.tl.pseudobulk(data, groupby="group", sample_key="sample", min_cells=2,
+                       min_replicates=2, max_fragments=None)
+    files = snap.ex.pseudobulk_coverage(data, groupby="group", out_dir=str(tmp_path / "t"))
+    labels = [str(x) for x in data.obs["group"]]
+    for bin_size in (1, 10, 100):
+        region = "chr1:1000-1100"
+        from_fragments = sa.get_coverage(data, region, labels, bin_size, None)["G"]
+        from_track = sa.read_coverage_region([str(files["G"])], region, bin_size)[0]
+        assert np.allclose(np.asarray(from_fragments), np.asarray(from_track)), bin_size
+
+def test_read_coverage_region_bins_insertions(tmp_path):
+    data = _pseudobulk_fragments(tmp_path)
+    snap.tl.pseudobulk(data, groupby="group", sample_key="sample", min_cells=2,
+                       min_replicates=2, max_fragments=None)
+    files = snap.ex.pseudobulk_coverage(data, groupby="group", out_dir=str(tmp_path / "t"))
+    track = str(files["G"])
+    # Four cells, fragments chr1 1000-1050, 1010-1060, 1020-1070, 1030-1080, so
+    # insertions at 1000, 1049, 1010, 1059, 1020, 1069, 1030, 1079.
+    assert sa.read_coverage_region([track], "chr1:1000-1100", 10)[0] == [
+        1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0
+    ]
+    assert sa.read_coverage_region([track], "chr1:1000-1005", 1)[0] == [1.0, 0, 0, 0, 0]
+    # A region that does not divide by the bin size gets a last, shorter bin.
+    assert len(sa.read_coverage_region([track], "chr1:1000-1095", 10)[0]) == 10
+
+def test_read_coverage_region_reads_several_tracks_in_order(tmp_path):
+    data = _pseudobulk_fragments(tmp_path)
+    snap.tl.pseudobulk(data, groupby="group", sample_key="sample", min_cells=2,
+                       min_replicates=2, max_fragments=None)
+    files = snap.ex.pseudobulk_coverage(data, groupby="group", out_dir=str(tmp_path / "t"))
+    order = ["G.S1", "G.S2", "G"]
+    values = sa.read_coverage_region([str(files[name]) for name in order], "chr1:1000-1100", 100)
+    assert [v[0] for v in values] == [4.0, 4.0, 8.0]
+
+def test_read_coverage_region_handles_a_chromosome_the_track_lacks(tmp_path):
+    """A group's track need not reach every chromosome; that is not an error."""
+    data = _pseudobulk_fragments(tmp_path)
+    snap.tl.pseudobulk(data, groupby="group", sample_key="sample", min_cells=2,
+                       min_replicates=2, max_fragments=None)
+    files = snap.ex.pseudobulk_coverage(data, groupby="group", out_dir=str(tmp_path / "t"))
+    assert sa.read_coverage_region([str(files["G"])], "chr3:0-50", 10)[0] == [0.0] * 5
+
+@pytest.mark.parametrize("region,bin_size,message", [
+    # `chr1-1000-2000` is not in this list: bed_utils reads it as chr1:1000-2000,
+    # the same tolerance `pl.coverage` already has.
+    ("nonsense", 100, "chrom:start-end"),
+    ("chr1:1000", 100, "chrom:start-end"),
+    ("chr1:1000-1000", 100, "empty"),
+    ("chr1:1000-2000", 0, "bin_size"),
+])
+def test_read_coverage_region_rejects_bad_input(tmp_path, region, bin_size, message):
+    data = _pseudobulk_fragments(tmp_path)
+    snap.tl.pseudobulk(data, groupby="group", sample_key="sample", min_cells=2,
+                       min_replicates=2, max_fragments=None)
+    files = snap.ex.pseudobulk_coverage(data, groupby="group", out_dir=str(tmp_path / "t"))
+    with pytest.raises(Exception, match=message):
+        sa.read_coverage_region([str(files["G"])], region, bin_size)
+
+def test_read_coverage_region_reports_a_missing_file(tmp_path):
+    with pytest.raises(Exception, match="could not open"):
+        sa.read_coverage_region([str(tmp_path / "nope.bw")], "chr1:0-100", 10)
