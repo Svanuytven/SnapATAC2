@@ -200,8 +200,13 @@ pub fn nonoverlapping_peak_indices(peaks: PyDataFrame, half_width: u64, rank_by:
             chroms.get(i).context("chrom is null")?,
             summit.saturating_sub(half_width),
             summit + half_width + 1,
-            // A null rank loses every contest rather than aborting the call.
-            ranks.get(i).unwrap_or(f64::NEG_INFINITY),
+            // A null or NaN rank loses every contest rather than aborting the
+            // call or, in the case of NaN, comparing equal to every other rank
+            // and so evicting better peaks.
+            ranks
+                .get(i)
+                .filter(|x| !x.is_nan())
+                .unwrap_or(f64::NEG_INFINITY),
         ));
     }
     items.sort_unstable_by(|a, b| a.1.cmp(b.1).then(a.2.cmp(&b.2)).then(a.0.cmp(&b.0)));
@@ -271,23 +276,23 @@ pub fn fetch_peaks<'py>(
                 .into_iter()
                 .filter(|x| !black.is_overlapped(x))
                 .collect::<Vec<_>>();
-            Ok((key, PyDataFrame(narrow_peak_to_dataframe(ps).unwrap())))
+            Ok((key, PyDataFrame(narrow_peak_to_dataframe(ps)?)))
         })
         .collect::<Result<_>>()
 }
 
 /// Convert dataframe to narrowpeak
 fn dataframe_to_narrow_peaks(df: &DataFrame) -> Result<Vec<NarrowPeak>> {
-    let chroms = df.column("chrom").unwrap().str()?;
-    let starts = df.column("start").unwrap().u64()?;
-    let ends = df.column("end").unwrap().u64()?;
-    let names = df.column("name").unwrap().str()?;
-    let scores = df.column("score").unwrap().u16()?;
-    let strands = df.column("strand").unwrap().str()?;
-    let signal_values = df.column("signal_value").unwrap().f64()?;
-    let p_values = df.column("p_value").unwrap().f64()?;
-    let q_values = df.column("q_value").unwrap().f64()?;
-    let peaks = df.column("peak").unwrap().u64()?;
+    let chroms = df.column("chrom")?.str()?;
+    let starts = df.column("start")?.u64()?;
+    let ends = df.column("end")?.u64()?;
+    let names = df.column("name")?.str()?;
+    let scores = df.column("score")?.u16()?;
+    let strands = df.column("strand")?.str()?;
+    let signal_values = df.column("signal_value")?.f64()?;
+    let p_values = df.column("p_value")?.f64()?;
+    let q_values = df.column("q_value")?.f64()?;
+    let peaks = df.column("peak")?.u64()?;
 
     let mut narrow_peaks = Vec::with_capacity(df.height());
     for i in 0..df.height() {

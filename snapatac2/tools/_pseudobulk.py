@@ -84,11 +84,12 @@ def pseudobulk(
         every cell; the table still reports the fragments of each replicate
         where that column is there.
     sample_ratio
-        A group with fewer than `min_cells / sample_ratio` cells has its
-        replicates drawn with replacement.
+        A group with fewer than `min_cells / sample_ratio` cells cannot give
+        each replicate its own cells, so its replicates are drawn from the
+        whole group and overlap.
     allow_resampling
-        If False, skip a group that would need replicates drawn with replacement
-        and warn, rather than making them.
+        If False, skip such a group and warn, rather than making overlapping
+        replicates for it.
     random_state
         Seed for every random step: which samples break a tie, which cells are
         moved, split, downsampled or drawn. The same seed gives the same
@@ -127,6 +128,16 @@ def pseudobulk(
       for every replicate to come out the same size. ArchR moves exactly
       `min_cells` per missing replicate, so one sample of 300 cells becomes
       replicates of 260 and 40.
+    - Each overlapping replicate holds the `min_cells` cells it was asked for,
+      drawn without replacement. ArchR draws them *with* replacement and then
+      sets a 0/1 column from the draw (`R/GroupCoverages.R`, line 604), so the
+      duplicates collapse and the replicate keeps only the cells drawn at least
+      once: about 63% of `min_cells`, which is 26 and 27 of 45 where it asked
+      for 40. Replacement is not what makes the replicates differ -- each is
+      drawn independently from the whole group -- it only shrinks them, below
+      the threshold that `min_cells` is there to guarantee.
+    - A group of `min_cells` cells or fewer gets one replicate of all of them
+      and a warning, since every draw would be the whole group.
     - Randomness comes from `random_state`. ArchR's `.leastOverlapCells` calls
       `set.seed(1)`, which resets the global generator of the R session.
     - Of the draws that overlap, the one whose *closest* two replicates are
@@ -207,6 +218,7 @@ def pseudobulk(
         )
         replicates = _apply_caps(
             replicates,
+            group=group,
             max_cells=max_cells,
             max_replicates=max_replicates,
             max_fragments=max_fragments,
@@ -370,10 +382,10 @@ def _overlapping_replicates(
     Reached when samples are ignored, or when a group has too few cells to give
     each replicate its own. With enough cells for `min_replicates` replicates of
     `min_cells`, the cells are shuffled and dealt out, so the replicates are
-    disjoint and every cell is used. Below that the draws overlap, and below
-    `min_cells / sample_ratio` cells they are made with replacement, which
-    leaves each replicate with the cells drawn at least once, so fewer than
-    `min_cells` of them.
+    disjoint and every cell is used. Below that each replicate is an
+    independent draw of `min_cells` cells from the whole group, so they overlap
+    but still differ. A group of `min_cells` or fewer gets one replicate of all
+    its cells, because every draw would be the whole group.
     """
     if cells.size >= min_cells * min_replicates:
         # ArchR draws `min_cells` cells per replicate here whatever the group
@@ -387,8 +399,8 @@ def _overlapping_replicates(
             for i, piece in enumerate(np.array_split(shuffled, min_replicates))
         ]
 
-    with_replacement = cells.size < min_cells / sample_ratio
-    if with_replacement and not allow_resampling:
+    needs_resampling = cells.size < min_cells / sample_ratio
+    if needs_resampling and not allow_resampling:
         logging.warning(
             "Group %s has %d cells, too few for %d replicates of %d cells, and "
             "allow_resampling is False, so it has no replicates.",
@@ -398,12 +410,32 @@ def _overlapping_replicates(
             min_cells,
         )
         return []
-    size = min_cells if with_replacement else min(min_cells, cells.size)
+
+    # ArchR draws `minCells` cells *with replacement* here
+    # (`R/GroupCoverages.R`, line 604) and then sets a 0/1 column from the draw,
+    # so the duplicates collapse and the replicate keeps only the cells drawn at
+    # least once: about 63% of `minCells`. A group of 45 cells asked for two
+    # replicates of 40 came out with 23 and 27, and a group of 30 with 21 and
+    # 20, which `tl.reproducible_peaks` then drops for holding fewer than
+    # `min_cells`. Replacement is not what makes the replicates differ -- each
+    # is drawn independently from the whole group, so they differ anyway -- it
+    # only shrinks them. Draw the cells the replicate is supposed to have.
+    if cells.size <= min_cells:
+        logging.warning(
+            "Group %s has %d cells, at or below min_cells=%d, so it gets one "
+            "replicate of all of them: any further replicate would hold the "
+            "same cells and the reproducibility filter would have nothing to "
+            "compare.",
+            group,
+            cells.size,
+            min_cells,
+        )
+        return [("Resampled1", _RESAMPLED, np.sort(cells))]
 
     best, best_score = None, -1
     for _ in range(iterations):
         draws = [
-            np.unique(rng.choice(cells, size=size, replace=with_replacement))
+            np.sort(rng.choice(cells, size=min_cells, replace=False))
             for _ in range(min_replicates)
         ]
         # Keep the draw whose closest two replicates are farthest apart. ArchR
@@ -426,6 +458,7 @@ def _overlapping_replicates(
 def _apply_caps(
     replicates: list[tuple[str, str, np.ndarray]],
     *,
+    group,
     max_cells: int,
     max_replicates: int | None,
     max_fragments: int | None,
@@ -452,6 +485,17 @@ def _apply_caps(
                 members = np.sort(members[order][keep])
             if members.size:
                 trimmed.append((name, kind, members))
+            else:
+                # Every cell on its own is over the cap, so nothing survives.
+                # Silence here would surface much later, as a group with too
+                # few replicates or none.
+                logging.warning(
+                    "Replicate %s of group %s has no cell under "
+                    "max_fragments=%d, so it is dropped.",
+                    name,
+                    group,
+                    max_fragments,
+                )
         capped = trimmed
 
     # Stable, so samples keep the shuffled order above when sizes tie.

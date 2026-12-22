@@ -334,6 +334,22 @@ def macs3(
             return peaks
 
 
+def _overlaps_any(q_start, q_end, starts, ends):
+    """For each query interval, whether any of `starts`/`ends` overlaps it.
+
+    Among the intervals that begin before the query ends, one overlaps the
+    query exactly when the largest end among them is past the query's start.
+    """
+    import numpy as np
+
+    order = np.argsort(starts, kind="stable")
+    reach = np.maximum.accumulate(ends[order])
+    # Count of intervals whose start is strictly before the query's end; an
+    # interval starting exactly at it does not overlap, the ends being open.
+    idx = np.searchsorted(starts[order], q_end, side="left") - 1
+    return (idx >= 0) & (reach[np.maximum(idx, 0)] > q_start)
+
+
 def merge_peaks(
     peaks: dict[str, "polars.DataFrame"],
     chrom_sizes: dict[str, int] | Genome,
@@ -435,13 +451,32 @@ def merge_peaks(
     sizes = np.array([chrom_sizes[c] for c in kept["chrom"]], dtype=np.int64)
     starts = np.clip(summits - half_width, 0, sizes)
     ends = np.minimum(summits + half_width + 1, sizes)
-    names = np.asarray(kept["__group"], dtype=object)
+    # Which groups held each survivor, not just the group whose row won the
+    # contest: `py_merge_peaks` marks every group with a peak that overlaps the
+    # survivor (`src/call_peaks.rs`, `find_index_of`), and both paths of this
+    # function have to agree, or `merged.filter(pl.col(group))` would quietly
+    # drop peaks that group called.
+    chroms = np.asarray(kept["chrom"], dtype=object)
+    held = {}
+    for group, df in peaks.items():
+        flags = np.zeros(kept.height, dtype=bool)
+        g_chrom = np.asarray(df["chrom"], dtype=object)
+        g_start = np.asarray(df["start"], dtype=np.int64)
+        g_end = np.asarray(df["end"], dtype=np.int64)
+        for chrom in np.unique(chroms):
+            here = np.flatnonzero(chroms == chrom)
+            there = np.flatnonzero(g_chrom == chrom)
+            if there.size:
+                flags[here] = _overlaps_any(
+                    starts[here], ends[here], g_start[there], g_end[there]
+                )
+        held[group] = flags
     return pl.DataFrame(
         {
             "Peaks": [
                 f"{c}:{s}-{e}" for c, s, e in zip(kept["chrom"], starts, ends)
             ],
-            **{group: names == group for group in peaks},
+            **held,
         }
     )
 

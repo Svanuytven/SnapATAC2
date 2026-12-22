@@ -12,7 +12,7 @@ from . import genome
 from snapatac2._snapatac2 import (
     set_write_options, get_write_options,
     AnnData, AnnDataSet, PyDNAMotif, PyDNAMotifScanner, PyDNAMotifTest, concat,
-    read, read_mtx, read_dataset, read_motifs,
+    read, read_mtx, read_dataset, read_motifs, read_gene_annotation,
 )
 
 __version__ = version("snapatac2")
@@ -22,6 +22,7 @@ __all__ = [
     "set_write_options", "get_write_options",
     "AnnData", "AnnDataSet", "concat", "read", "read_mtx", "read_dataset", "read_10x_mtx",
     "PyDNAMotif", "PyDNAMotifScanner", "PyDNAMotifTest", "read_motifs",
+    "read_gene_annotation",
 ]
 
 import logging
