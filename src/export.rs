@@ -1,13 +1,14 @@
 use crate::utils::{read_genomic_ranges, AnnDataLike};
 use snapatac2_core::{
     export::{CoverageOutputFormat, Exporter, Normalization},
+    preprocessing::Fragment,
     utils, SnapData,
 };
 
 use anndata::Backend;
 use anndata_hdf5::H5;
-use anyhow::{ensure, Result};
-use bed_utils::bed::{io::Reader, map::GIntervalMap, BEDLike, GenomicRange};
+use anyhow::{bail, ensure, Result};
+use bed_utils::bed::{io::Reader, map::GIntervalMap, BEDLike, GenomicRange, Strand};
 use pyo3::{prelude::*, pybacked::PyBackedStr};
 use std::ops::Deref;
 use std::str::FromStr;
@@ -141,64 +142,92 @@ pub fn export_coverage(
 }
 
 #[pyfunction]
+#[pyo3(signature = (adata, region, groups, bin_size=100, normalization=Some("cpm".to_owned())))]
 pub fn get_coverage(
     adata: AnnDataLike,
     region: &str,
     groups: Vec<String>,
+    bin_size: u64,
+    normalization: Option<String>,
 ) -> Result<HashMap<String, Vec<f64>>> {
+    let normalization = match normalization.as_deref() {
+        None => None,
+        Some(x) if x.eq_ignore_ascii_case("cpm") => Some(Normalization::CPM),
+        Some(x) => bail!("unknown normalization method for get_coverage: {}", x),
+    };
     macro_rules! run {
         ($data:expr) => {
-            get_coverage_helper($data, region, &groups)
+            get_coverage_helper($data, region, &groups, bin_size, normalization)
         };
     }
     crate::with_anndata!(&adata, run)
+}
+
+/// Tn5 insertion positions of a fragment: both ends of a paired fragment, the 5' end
+/// of a single-end read. The definition is `Fragment::to_insertions`; it is repeated
+/// here to avoid allocating a `GenomicRange` per insertion of every fragment read.
+fn insertion_positions(fragment: &Fragment) -> (u64, Option<u64>) {
+    match fragment {
+        Fragment::Paired(x) => (x.start, Some(x.end - 1)),
+        Fragment::Single(x) => match x.strand {
+            Strand::Forward => (x.start, None),
+            Strand::Reverse => (x.end - 1, None),
+        },
+    }
 }
 
 fn get_coverage_helper<A: SnapData>(
     adata: &A,
     region: &str,
     groups: &[String],
+    bin_size: u64,
+    normalization: Option<Normalization>,
 ) -> Result<HashMap<String, Vec<f64>>> {
     ensure!(
         adata.n_obs()? == groups.len(),
         "Length of groups must match number of cells"
     );
+    ensure!(bin_size >= 1, "bin_size must be at least 1");
 
     let region = GenomicRange::from_str(region).unwrap();
-    let mut total_counts = HashMap::new();
+    let n_bins = region.len().div_ceil(bin_size) as usize;
+    let mut total_insertions = HashMap::new();
     let mut counts = HashMap::new();
     adata
         .get_fragment_iter(1000)?
         .into_fragment_groups(|i| &groups[i])
         .try_for_each(|frags| {
             frags?.into_iter().for_each(|(k, frags)| {
-                let total = total_counts.entry(k.to_string()).or_insert(0);
-                let count = counts
-                    .entry(k.to_string())
-                    .or_insert(vec![0.0; region.len() as usize]);
+                let total = total_insertions.entry(k.to_string()).or_insert(0u64);
+                let count = counts.entry(k.to_string()).or_insert(vec![0.0; n_bins]);
 
                 frags.iter().for_each(|(_, f)| {
-                    // The total is the group's library size, the denominator of the
-                    // per-million scaling below, so it counts every fragment of the
-                    // group. Only the track itself is restricted to the region.
-                    *total += f.len();
-                    if f.chrom() != region.chrom() {
-                        return;
-                    }
-                    let start =
-                        f.start().max(region.start()).saturating_sub(region.start()) as usize;
-                    let end = f.end().min(region.end()).saturating_sub(region.start()) as usize;
-                    for i in start..end {
-                        count[i] += 1.0;
-                    }
+                    let (first, second) = insertion_positions(f);
+                    // The total is the group's library size in insertions, the
+                    // denominator of the CPM scaling below, so it counts every
+                    // insertion of the group. Only the track is restricted to
+                    // the region, and only fragments on its own chromosome count.
+                    let in_region = f.chrom() == region.chrom();
+                    std::iter::once(first)
+                        .chain(second)
+                        .for_each(|pos| {
+                            *total += 1;
+                            if in_region && pos >= region.start() && pos < region.end() {
+                                count[((pos - region.start()) / bin_size) as usize] += 1.0;
+                            }
+                        });
                 });
             });
             anyhow::Ok(())
         })?;
 
-    counts.iter_mut().for_each(|(k, v)| {
-        let total = *total_counts.get(k).unwrap() as f64 / 1e6;
-        v.iter_mut().for_each(|x| *x /= total);
-    });
+    if let Some(Normalization::CPM) = normalization {
+        counts.iter_mut().for_each(|(k, v)| {
+            let total = *total_insertions.get(k).unwrap() as f64 / 1e6;
+            if total > 0.0 {
+                v.iter_mut().for_each(|x| *x /= total);
+            }
+        });
+    }
     Ok(counts)
 }
