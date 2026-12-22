@@ -391,6 +391,9 @@ def _archr_scenarios():
 
 # ArchR's replicate sizes that this implementation deliberately does not
 # reproduce. Both are explained in `tl.pseudobulk`'s `Differences from ArchR`.
+# Where the fork departs from ArchR, keyed by scenario: a list of sizes it must
+# produce instead, `None` where only the replicate count is comparable, or
+# ("balanced", n) where the sizes depend on the draw but must come out even.
 _EXPECTED_DEVIATIONS = {
     # ArchR counts a sample with exactly min_cells as passing but does not keep
     # it as a replicate, so S2 and S3 are merged into one of 80 cells.
@@ -398,6 +401,19 @@ _EXPECTED_DEVIATIONS = {
     # Drawing with replacement keeps the cells drawn at least once, and how many
     # that is depends on the generator. ArchR got 26 and 27 of 45.
     "very_few_cells_with_replacement": None,
+    # ArchR moves exactly min_cells cells out of the passing samples, so its
+    # replicates come out lopsided: 300 cells as 260 and 40, 120 as 80 and 40.
+    # The fork moves enough for them to come out even.
+    "single_sample_large": [150, 150],
+    "borrow_from_passing": [60, 60],
+    # Same rule with two passing samples and a third replicate to fill. How much
+    # each sample gives up depends on the draw, so only the balance is fixed.
+    # ArchR got 81, 79 and 40.
+    "min_replicates_3": ("balanced", 3),
+    # ArchR draws min_cells cells per replicate however many the group holds, so
+    # 300 unlabelled cells give two replicates of 40 and discard the other 220.
+    # The fork deals the cells out: disjoint replicates that use every cell.
+    "no_labels": [150, 150],
 }
 
 @pytest.mark.parametrize("scenario_name", [s["scenario"] for s in _archr_scenarios()[0]])
@@ -424,13 +440,21 @@ def test_pseudobulk_matches_the_archr_reference_scenarios(scenario_name):
         inplace=False,
     )
     ours = sorted(table["n_cells"])
-    expected = _EXPECTED_DEVIATIONS.get(scenario_name, sorted(archr_sizes[scenario_name]))
+    archr = sorted(archr_sizes[scenario_name])
+    expected = _EXPECTED_DEVIATIONS.get(scenario_name, archr)
     if expected is None:
         # Only the count of replicates is comparable for a draw with replacement.
-        assert len(ours) == len(archr_sizes[scenario_name])
+        assert len(ours) == len(archr)
         assert all(0 < n <= int(scenario["n_cells"]) for n in ours)
+    elif isinstance(expected, tuple):
+        _, n_replicates = expected
+        n_cells = int(scenario["n_cells"])
+        assert len(ours) == n_replicates, f"ArchR: {archr}"
+        assert sum(ours) == n_cells, f"ArchR: {archr}"
+        target = n_cells / n_replicates
+        assert max(abs(n - target) for n in ours) <= 0.15 * target, ours
     else:
-        assert ours == expected, f"ArchR: {sorted(archr_sizes[scenario_name])}"
+        assert ours == expected, f"ArchR: {archr}"
 
 def test_pseudobulk_same_seed_gives_the_same_replicates():
     counts = {"S1": 100, "S2": 30, "S3": 25}
@@ -856,3 +880,32 @@ def test_markov_matrix_rejects_a_ka_below_one():
     graph = _distance_graph({0: {1: 1.0}, 1: {0: 1.0}}, 2)
     with pytest.raises(ValueError, match="ka must be at least 1"):
         make_markov_matrix(graph, ka=0)
+
+def test_pseudobulk_uses_every_cell_when_samples_are_ignored():
+    """With no usable samples, replicates must be disjoint and cover the group.
+
+    ArchR draws `min_cells` cells per replicate however many the group holds
+    (`R/GroupCoverages.R` line 557), so most of a large cluster is discarded.
+    """
+    adata = _labelled_adata({"S1": 1000})
+    table = snap.tl.pseudobulk(adata, groupby="group", sample_key=None,
+                               min_cells=40, min_replicates=2, max_cells=10_000,
+                               max_fragments=None, inplace=False)
+    assert sorted(table["n_cells"]) == [500, 500]
+
+    adata = _labelled_adata({"S1": 1000})
+    snap.tl.pseudobulk(adata, groupby="group", sample_key=None, min_cells=40,
+                       min_replicates=3, max_cells=10_000, max_fragments=None)
+    membership = adata.obsm["pseudobulk"]
+    # Disjoint: no cell in two replicates. Complete: no cell in none.
+    assert list(np.ravel(membership.sum(axis=1))) == [1] * adata.n_obs
+    assert sorted(adata.uns["pseudobulk"]["n_cells"]) == [333, 333, 334]
+
+def test_pseudobulk_still_overlaps_when_the_cells_run_out():
+    """Below min_cells * min_replicates the replicates have to share cells."""
+    adata = _labelled_adata({"S1": 60})
+    snap.tl.pseudobulk(adata, groupby="group", sample_key=None, min_cells=40,
+                       min_replicates=2, max_fragments=None)
+    table, membership = adata.uns["pseudobulk"], adata.obsm["pseudobulk"]
+    assert sorted(table["n_cells"]) == [40, 40]
+    assert membership.sum() == 80 and membership.shape[0] == 60
