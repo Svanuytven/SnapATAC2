@@ -492,8 +492,8 @@ def browser_tracks(
     Examples
     --------
     >>> import snapatac2 as snap
-    >>> adata = snap.read(snap.datasets.pbmc5k(type="annotated_h5ad"))
-    >>> snap.tl.pseudobulk(adata, groupby="cell_type")
+    >>> adata = snap.read(snap.datasets.pbmc5k(type="annotated_h5ad"), backed=None)
+    >>> snap.tl.pseudobulk(adata, groupby="cell_type", sample_key=None)
     >>> tracks = snap.ex.pseudobulk_coverage(adata, groupby="cell_type")
     >>> fig = snap.pl.browser_tracks(
     ...     adata, gene="CD3E", groupby="cell_type", tracks=tracks,
