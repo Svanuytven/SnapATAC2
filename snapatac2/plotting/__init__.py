@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import logging
+from typing import Literal
 
 import snapatac2
 from snapatac2._snapatac2 import AnnData, AnnDataSet
@@ -558,11 +559,26 @@ def coverage(
     region: str,
     groupby: str | list[str],
     out_file: str | None = None,
+    *,
+    bin_size: int = 100,
+    normalization: Literal["cpm"] | None = "cpm",
 ):
-    """Plot coverage tracks for grouped cells across one genomic region.
+    """Plot Tn5 insertion tracks for grouped cells across one genomic region.
 
     Use this function for quick local inspection of coverage patterns. Install
     ``matplotlib`` before calling it.
+
+    Each track counts Tn5 insertions, that is both ends of a paired fragment and
+    the 5' end of a single-end read, in bins of ``bin_size`` base pairs. This is
+    what `Signac
+    <https://stuartlab.org/signac/reference/coverageplot>`_ and ArchR plot; the
+    span between the two ends of a fragment is not counted, since it is not
+    itself evidence of accessibility.
+
+    With ``normalization="cpm"`` the counts are divided by the group's total
+    number of insertions in the whole dataset, in millions, so tracks of groups
+    with different sequencing depth are comparable and the unit does not depend
+    on which groups are plotted.
 
     This is a simple implementation for quick visualization. For more advanced
     visualization, export the data with :func:`snapatac2.ex.export_coverage` and
@@ -574,6 +590,8 @@ def coverage(
       export coverage files instead.
     - Do NOT pass multiple genomic intervals. ``region`` must be a single string
       formatted as ``"chrom:start-end"``.
+    - Do NOT compare raw tracks across groups with ``normalization=None``; the
+      taller track is then usually just the deeper one.
 
     Parameters
     ----------
@@ -588,6 +606,12 @@ def coverage(
     out_file : str or None
         Output path for saving the Matplotlib figure. If ``None``, display the
         plot with ``matplotlib.pyplot.show``.
+    bin_size : int, default: 100
+        Width of the bins in base pairs. Insertions are counted per bin; 1 gives
+        single-base resolution, which is very sparse for one region.
+    normalization : {"cpm"} or None, default: "cpm"
+        Track normalization. ``"cpm"`` divides by the group's total insertions
+        in millions, giving insertions per million. Use ``None`` for raw counts.
 
     Returns
     -------
@@ -606,6 +630,8 @@ def coverage(
     ...     adata,
     ...     region="chr1:100000-200000",
     ...     groupby="cell_type",
+    ...     bin_size=100,
+    ...     normalization="cpm",
     ...     out_file="coverage.png",
     ... )
     """
@@ -616,7 +642,9 @@ def coverage(
     groupby = [x for x in groupby]
     signal_values = []
     track_names = []
-    for k, v in sorted(list(internal.get_coverage(adata, region, groupby).items())):
+    coverage_tracks = internal.get_coverage(
+        adata, region, groupby, bin_size, normalization)
+    for k, v in sorted(list(coverage_tracks.items())):
         track_names.append(k)
         signal_values.append(v)
     signal_values = np.array(signal_values)
@@ -653,7 +681,8 @@ def coverage(
     axes[-1].set_xticklabels([str(start), str(end)])
     axes[-1].set_xlabel(region)
 
-    fig.supylabel("RPM")
+    fig.supylabel(
+        "insertions per million" if normalization == "cpm" else "insertions")
 
     if out_file is None:
         plt.show()

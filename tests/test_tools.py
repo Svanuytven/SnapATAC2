@@ -254,25 +254,46 @@ def test_coverage_ignores_other_chromosomes(tmp_path, backed):
     """get_coverage must count only fragments on the region's own chromosome.
 
     Without the chromosome check in `get_coverage_helper` every fragment of the
-    dataset is clipped into the window, so the same window on chr1 and chr2 gives
+    dataset is counted into the window, so the same window on chr1 and chr2 gives
     the same track and group B gets signal where it has no chr1 fragment at all.
     """
     data, groups = _coverage_test_data(
         tmp_path, file=h5ad(Path(tmp_path)) if backed else None)
 
-    cov = sa.get_coverage(data, "chr1:1000-1100", groups)
+    cov = sa.get_coverage(data, "chr1:1000-1100", groups, 1, "cpm")
 
-    # Counts are divided by the group's total fragment length in bases / 1e6,
-    # over the whole dataset: A has 50 + 100, B has 100 + 100.
-    expected_a = np.array([1.0] * 50 + [0.0] * 50) / ((50 + 100) / 1e6)
+    # Insertions sit at both ends of a paired fragment, so group A's chr1
+    # fragment puts one at 1000 and one at 1049. Each group has 4 insertions in
+    # the whole dataset, which is the CPM denominator.
+    expected_a = np.zeros(100)
+    expected_a[[0, 49]] = 1.0 / (4 / 1e6)
     np.testing.assert_allclose(cov["A"], expected_a)
     np.testing.assert_allclose(cov["B"], np.zeros(100))
 
     # The defect's signature: the same window on another chromosome gave an
-    # identical track.
-    cov2 = sa.get_coverage(data, "chr2:1000-1100", groups)
+    # identical track. Group A's chr2 insertions are at 1000 and 1099.
+    cov2 = sa.get_coverage(data, "chr2:1000-1100", groups, 1, "cpm")
     assert not np.allclose(cov["A"], cov2["A"])
     assert not np.allclose(cov["B"], cov2["B"])
 
     if backed:
         data.close()
+
+def test_coverage_counts_insertions_in_bins(tmp_path):
+    """Tracks count Tn5 insertions per bin, not the span of the fragment."""
+    data, groups = _coverage_test_data(tmp_path)
+
+    raw = sa.get_coverage(data, "chr1:1000-1100", groups, 50, None)
+    # Both insertions of the 50 bp chr1 fragment, at 1000 and 1049, fall in the
+    # first 50 bp bin. Counting the fragment's span would give 50 in that bin.
+    np.testing.assert_allclose(raw["A"], [2.0, 0.0])
+    np.testing.assert_allclose(raw["B"], [0.0, 0.0])
+
+    cpm = sa.get_coverage(data, "chr1:1000-1100", groups, 50, "cpm")
+    np.testing.assert_allclose(cpm["A"], [2.0 / (4 / 1e6), 0.0])
+
+    # A region that is not a whole number of bins keeps the last, partial bin.
+    assert len(sa.get_coverage(data, "chr1:1000-1120", groups, 50, None)["A"]) == 3
+
+    with pytest.raises(Exception):
+        sa.get_coverage(data, "chr1:1000-1100", groups, 50, "rpkm")

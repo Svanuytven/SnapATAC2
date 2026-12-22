@@ -6,6 +6,7 @@
 
   - igraph is now an optional dependency, as it is GPL-licensed.
     Install it with `pip install snapatac2[leiden]` to use `tl.leiden`, `tl.leiden_sweep`, `tl.aggregate_cells`, `tl.pagerank` and `pp.select_features` with `max_iter > 1`.
+  - `pl.coverage` now counts Tn5 insertions, both ends of a paired fragment and the 5' end of a single-end read, in bins of `bin_size` base pairs, as Signac and ArchR do, instead of the span between the two ends of each fragment at single-base resolution. It normalizes to insertions per million insertions of the group, set by the new `normalization` argument. The new `bin_size` argument defaults to 100; pass `bin_size=1` for the old resolution.
 
 ### Bugs fixed:
 
