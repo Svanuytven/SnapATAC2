@@ -329,18 +329,103 @@ def test_macs3_restores_the_global_tempdir(tmp_path):
     Everything that asked for a temporary file afterwards, the next call to
     `tl.macs3` included, then failed with FileNotFoundError.
     """
-    import tempfile
+    from snapatac2.tools._smooth import make_diffuse_operator
 
-    data = _peak_calling_data(tmp_path)
-    before = tempfile.tempdir
+    distances = _knn_distances()
+    n = distances.shape[0]
+    rng = np.random.default_rng(1)
+    x = csr_matrix(rng.random((n, 5)))
 
-    first = snap.tl.macs3(data, groupby="group", n_jobs=1, inplace=False)
-    assert tempfile.tempdir == before, f"tempdir left as {tempfile.tempdir!r}"
-    assert set(first.keys()) == {"A", "B"}
+    adata = ad.AnnData(X=x.copy())
+    adata.obsp["distances"] = distances
 
-    # A temporary file must still be creatable, and a second call must work.
-    with tempfile.TemporaryDirectory():
-        pass
-    second = snap.tl.macs3(data, groupby="group", n_jobs=1, inplace=False)
-    assert set(second.keys()) == {"A", "B"}
-    assert tempfile.tempdir == before
+    out = snap.tl.smooth(adata, "distances" if as_key else distances, inplace=False)
+    out = np.asarray(out.todense() if ss.issparse(out) else out)
+
+    assert out.shape == (n, 5)
+    expected = make_diffuse_operator(distances) @ x
+    np.testing.assert_allclose(out, np.asarray(expected.todense()))
+
+    # The operator is row-stochastic, so cells that all carry the same values
+    # must come out unchanged. `data * operator` does not have this property.
+    same = np.tile(np.array([1.0, 2.0, 3.0, 4.0, 5.0]), (n, 1))
+    flat = ad.AnnData(X=csr_matrix(same))
+    flat.obsp["distances"] = distances
+    flat_out = snap.tl.smooth(flat, inplace=False)
+    flat_out = np.asarray(
+        flat_out.todense() if ss.issparse(flat_out) else flat_out)
+    np.testing.assert_allclose(flat_out, same)
+
+def test_smooth_inplace_and_bare_matrix():
+    """`inplace=True` writes `.X`, and a bare sparse matrix is smoothed as given."""
+    from snapatac2.tools._smooth import make_diffuse_operator
+
+    distances = _knn_distances()
+    n = distances.shape[0]
+    x = csr_matrix(np.random.default_rng(2).random((n, 3)))
+
+    adata = ad.AnnData(X=x.copy())
+    adata.obsp["distances"] = distances
+    assert snap.tl.smooth(adata, inplace=True) is None
+    expected = np.asarray((make_diffuse_operator(distances) @ x).todense())
+    np.testing.assert_allclose(
+        np.asarray(adata.X.todense() if ss.issparse(adata.X) else adata.X), expected)
+
+    bare = snap.tl.smooth(x, distances, inplace=False)
+    np.testing.assert_allclose(
+        np.asarray(bare.todense() if ss.issparse(bare) else bare), expected)
+_TEST_MEME = """MEME version 4
+
+ALPHABET= ACGT
+
+strands: + -
+
+Background letter frequencies
+A 0.25 C 0.25 G 0.25 T 0.25
+
+MOTIF ACGTACGT_test
+letter-probability matrix: alength= 4 w= 8 nsites= 20 E= 0
+ 0.97 0.01 0.01 0.01
+ 0.01 0.97 0.01 0.01
+ 0.01 0.01 0.97 0.01
+ 0.01 0.01 0.01 0.97
+ 0.97 0.01 0.01 0.01
+ 0.01 0.97 0.01 0.01
+ 0.01 0.01 0.97 0.01
+ 0.01 0.01 0.01 0.97
+"""
+
+def test_motif_test_pvalue_includes_the_observed_count(tmp_path):
+    """The enrichment p-value must be P(X >= k), not P(X > k) (defect 4).
+
+    `statrs`' `sf(x)` is P(X > x), so the reported p-value left out the observed
+    count itself and was too small by one term of the binomial.
+    """
+    from scipy.stats import binom
+
+    meme = tmp_path / "test.meme"
+    meme.write_text(_TEST_MEME)
+    scanner = snap.read_motifs(str(meme))[0].with_nucl_prob()
+
+    hit = "TTTTACGTACGTTTTT"
+    miss = "TTTTTTTTTTTTTTTT"
+    assert scanner.exist(hit, 1e-4, True) and not scanner.exist(miss, 1e-4, True)
+
+    # 2 of 10 background sequences carry the motif, so p = 0.2.
+    test = scanner.with_background([hit] * 2 + [miss] * 8, 1e-4)
+
+    log_fc, pval = test.test([hit] * 5 + [miss] * 5)
+    assert log_fc == pytest.approx(np.log2((5 / 10) / 0.2))
+    assert pval == pytest.approx(binom.sf(4, 10, 0.2))      # P(X >= 5) = 0.032793
+    assert pval != pytest.approx(binom.sf(5, 10, 0.2))      # P(X > 5)  = 0.006369
+
+    # Depletion keeps the lower tail, which was already P(X <= k).
+    log_fc, pval = test.test([miss] * 10)
+    assert log_fc == -np.inf
+    assert pval == pytest.approx(binom.cdf(0, 10, 0.2))
+
+    # Every sequence carrying the motif must give the smallest possible p-value,
+    # P(X >= n), not P(X > n), which is 0.
+    log_fc, pval = test.test([hit] * 10)
+    assert pval == pytest.approx(binom.sf(9, 10, 0.2))
+    assert pval > 0

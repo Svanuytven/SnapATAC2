@@ -12,7 +12,8 @@
 
   - Fix `tl.spectral` with `sample_size` returning complex-valued embeddings with NumPy >= 2.5, which crashed on backed AnnData.
   - Fix `pl.coverage` counting fragments from every chromosome, not just the one the region is on, which gave the same track for the same window on any chromosome.
-  - Fix `tl.macs3` with `n_jobs=1` leaving Python's global `tempfile.tempdir` pointing at the deleted temporary directory of the run, so that a second call in the same session, and anything else asking for a temporary file, failed with `FileNotFoundError`.
+  - Fix `tl.smooth`, which raised `TypeError` on every input because the arguments of its `isinstance` calls were swapped, and then multiplied the data by the diffusion operator from the right instead of the left. It now also accepts in-memory AnnData, and is listed in the API documentation.
+  - Fix the enrichment p-value of `PyDNAMotifTest.test`, which reported P(X > k) instead of P(X >= k) and so left out the observed count itself. For 5 of 10 target sequences against a background rate of 0.2 it reported 0.0064 where 0.0328 is correct. `tl.motif_enrichment` is unaffected: it runs its own binomial and hypergeometric tests in Python, which already use the `sf(k - 1)` convention.
 
 ## Release 2.10.0 (released July 28, 2026)
 
