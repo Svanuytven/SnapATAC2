@@ -297,3 +297,70 @@ def test_coverage_counts_insertions_in_bins(tmp_path):
 
     with pytest.raises(Exception):
         sa.get_coverage(data, "chr1:1000-1100", groups, 50, "rpkm")
+
+def _distance_graph(neighbors: dict[int, dict[int, float]], n: int):
+    """Build an n x n CSR distance graph from {cell: {neighbor: distance}}.
+
+    Zero distances are kept as explicit entries, as `pp.knn` stores them for
+    cells that share an embedding.
+    """
+    data, indices, indptr = [], [], [0]
+    for i in range(n):
+        for j, d in sorted(neighbors.get(i, {}).items()):
+            indices.append(j)
+            data.append(d)
+        indptr.append(len(indices))
+    return csr_matrix(
+        (np.array(data, dtype=np.float64), np.array(indices), np.array(indptr)),
+        shape=(n, n),
+    )
+
+def test_markov_matrix_kernel_width_follows_the_nearest_neighbors():
+    """A row with two neighbors must take its width from the near one.
+
+    `ka` was `int(nnz / 3)`, which is 0 below three neighbors, and
+    `sort(row)[ka - 1]` then wrapped round to the farthest neighbor.
+    """
+    from snapatac2.tools._smooth import make_markov_matrix
+    graph = _distance_graph({0: {1: 1.0, 2: 4.0}, 1: {0: 1.0, 2: 3.0}, 2: {1: 3.0}}, 3)
+    m = np.asarray(make_markov_matrix(graph).todense())
+    # With sigma at the near neighbor, the far one weighs exp(-16); with sigma
+    # at the far neighbor it weighs exp(-1), which survives normalization.
+    assert m[0, 2] < 1e-5, m[0, 2]
+    assert np.allclose(m.sum(axis=1), 1.0)
+
+def test_markov_matrix_survives_cells_that_share_an_embedding():
+    """Neighbors at distance 0 made sigma 0, and 0 / 0 put nan in the row."""
+    from snapatac2.tools._smooth import make_markov_matrix
+    # Cell 0 has six neighbors, so ka is 2 and the 2nd nearest is at distance 0.
+    neighbors = {0: {1: 0.0, 2: 0.0, 3: 1.0, 4: 2.0, 5: 3.0, 6: 4.0}}
+    for i in range(1, 7):
+        neighbors[i] = {0: neighbors[0][i], (i % 6) + 1: 1.0 + i}
+    m = make_markov_matrix(_distance_graph(neighbors, 7))
+    assert np.isfinite(m.data).all(), "nan or inf in the operator"
+    assert np.allclose(np.ravel(m.sum(axis=1)), 1.0)
+    # The two neighbors sitting on top of cell 0 must not be weighed below the
+    # ones a whole unit away.
+    row = np.asarray(m[0].todense()).ravel()
+    assert row[1] > row[3] and row[2] > row[3], row
+
+def test_markov_matrix_gives_equal_weights_when_every_neighbor_coincides(caplog):
+    from snapatac2.tools._smooth import make_markov_matrix
+    graph = _distance_graph({0: {1: 0.0, 2: 0.0}, 1: {0: 0.0, 2: 1.0}, 2: {1: 1.0}}, 3)
+    with caplog.at_level("WARNING"):
+        m = np.asarray(make_markov_matrix(graph).todense())
+    assert "distance 0" in caplog.text
+    assert np.isfinite(m).all()
+    assert np.allclose(m.sum(axis=1), 1.0)
+
+def test_markov_matrix_rejects_an_isolated_cell():
+    from snapatac2.tools._smooth import make_markov_matrix
+    graph = _distance_graph({0: {2: 1.0}, 2: {0: 1.0}}, 3)
+    with pytest.raises(ValueError, match="cell 1 has no neighbors"):
+        make_markov_matrix(graph)
+
+def test_markov_matrix_rejects_a_ka_below_one():
+    from snapatac2.tools._smooth import make_markov_matrix
+    graph = _distance_graph({0: {1: 1.0}, 1: {0: 1.0}}, 2)
+    with pytest.raises(ValueError, match="ka must be at least 1"):
+        make_markov_matrix(graph, ka=0)

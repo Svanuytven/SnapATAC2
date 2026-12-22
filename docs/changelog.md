@@ -12,6 +12,7 @@
 
   - Fix `tl.spectral` with `sample_size` returning complex-valued embeddings with NumPy >= 2.5, which crashed on backed AnnData.
   - Fix `pl.coverage` counting fragments from every chromosome, not just the one the region is on, which gave the same track for the same window on any chromosome.
+  - Fix the adaptive kernel behind `tl.smooth`. The kernel width came from `int(nnz / 3)`, which is 0 for a cell with fewer than three stored neighbours, and the index then wrapped round to the cell's farthest neighbour instead of a near one. Where the chosen neighbour sat at distance 0, which happens when cells share an embedding, dividing by that width put nan in the row and each diffusion step carried it a hop further. A cell with no neighbours raised `IndexError`. The width is now at least the nearest neighbour, falls back to the nearest neighbour that is not coincident, and an isolated cell raises a message that names it. `make_markov_matrix` and `make_diffuse_operator` take `ka` to set the rank directly.
 
 ## Release 2.10.0 (released July 28, 2026)
 
