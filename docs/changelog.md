@@ -35,7 +35,7 @@
   - Fix `tl.reproducible_peaks` leaving `peak` at `half_width` when a summit within `half_width` of position 0 clamped the start, so `start + peak` no longer named the summit.
   - Fix `nonoverlapping_peak_indices` letting a NaN rank win a contest, since it compares equal to every other rank.
   - `tl.pseudobulk` warns when `max_fragments` leaves a replicate with no cell at all, instead of dropping it silently.
-  - Fix `pl.coverage` aborting the interpreter on a region it cannot read, and returning nothing for one whose end is not after its start; both now raise.
+  - Fix `pl.coverage` panicking on a region it cannot read, which raised a `PanicException` that `except Exception` does not catch, and returning empty tracks for a region whose end is not after its start. Both now raise `RuntimeError`.
   - Fix `metrics.tsse` misplacing the profile of a plus-strand TSS within 2 kb of the start of its chromosome. The window's start was clamped at 0 and positions were counted from it, which moved that TSS's insertions off the centre of the profile. The main chromosomes of hg38 and mm10 have no such TSS; chrM has several, and `tsse` leaves chrM out by default.
 
   - Fix `tl.spectral` with `sample_size` returning complex-valued embeddings with NumPy >= 2.5, which crashed on backed AnnData.
