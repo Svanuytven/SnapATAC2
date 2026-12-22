@@ -299,26 +299,35 @@ def test_coverage_counts_insertions_in_bins(tmp_path):
     with pytest.raises(Exception):
         sa.get_coverage(data, "chr1:1000-1100", groups, 50, "rpkm")
 
-def _knn_distances(n=12, k=4, seed=0):
-    """A symmetric k-nearest-neighbour distance graph over points on a line."""
-    rng = np.random.default_rng(seed)
-    x = np.sort(rng.uniform(0, 10, n))
-    d = np.abs(x[:, None] - x[None, :])
-    rows = []
-    for i in range(n):
-        order = np.argsort(d[i])
-        keep = [j for j in order if j != i][:k]
-        row = np.zeros(n)
-        row[keep] = d[i, keep]
-        rows.append(row)
-    return csr_matrix(np.array(rows))
+def _peak_calling_data(tmp_path, n_cells=40, per_locus=12):
+    """Fragments piled at three loci per group, so MACS3 has something to call."""
+    rng = np.random.default_rng(0)
+    loci = {"A": [1_000_000, 2_000_000, 3_000_000], "B": [1_500_000, 2_500_000, 3_500_000]}
+    lines = []
+    for group, centres in loci.items():
+        for cell in range(n_cells):
+            barcode = f"{group}{cell:04d}"
+            for centre in centres:
+                for start in rng.normal(centre, 80, per_locus).astype(int):
+                    lines.append(f"chr1\t{start}\t{start + 120}\t{barcode}\t1\n")
+    fragment_file = tmp_path / "peaks.tsv"
+    fragment_file.write_text("".join(lines))
+    data = snap.pp.import_fragments(
+        str(fragment_file),
+        chrom_sizes={"chr1": 10_000_000},
+        min_num_fragments=0,
+        sorted_by_barcode=False,
+    )
+    data.obs["group"] = [b[0] for b in data.obs_names]
+    return data
 
-@pytest.mark.parametrize("as_key", [False, True])
-def test_smooth_diffuses_features_over_cells(as_key):
-    """tl.smooth must run, and must apply the operator to the cells, not the features.
+def test_macs3_restores_the_global_tempdir(tmp_path):
+    """tl.macs3 must leave `tempfile.tempdir` as it found it (defect 7).
 
-    The `isinstance` arguments were swapped, so every call raised TypeError, and
-    the product was `data * operator`, which is the wrong way round.
+    With `n_jobs=1` the worker runs in this process and set `tempfile.tempdir`
+    to the run's temporary directory, which is deleted when the call returns.
+    Everything that asked for a temporary file afterwards, the next call to
+    `tl.macs3` included, then failed with FileNotFoundError.
     """
     from snapatac2.tools._smooth import make_diffuse_operator
 

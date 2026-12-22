@@ -39,10 +39,13 @@ impl FromStr for DNAMotif {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut lines = s.lines();
-        let first_line = lines.next().unwrap();
-        if &first_line[..5] != "MOTIF" {
-            return Err(Error::new(ErrorKind::Other, "MOTIF not found"));
-        }
+        // Not `&first_line[..5]`: that panics on a line shorter than five
+        // bytes, and on one whose fifth byte is inside a character.
+        let first_line = lines.next().unwrap_or("").trim();
+        let id = match first_line.strip_prefix("MOTIF") {
+            Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim().to_string(),
+            _ => return Err(Error::new(ErrorKind::Other, "MOTIF not found")),
+        };
         // skip
         lines.next();
         let pwm = lines
@@ -57,7 +60,7 @@ impl FromStr for DNAMotif {
             .collect();
 
         Ok(DNAMotif {
-            id: first_line.strip_prefix("MOTIF ").unwrap().to_string(),
+            id,
             name: None,
             family: None,
             probability: pwm,
@@ -122,12 +125,17 @@ impl DNAMotif {
             .probability
             .iter()
             .scan(0.0, |state, prob| {
-                let (i, p) = prob
+                // The most a position can contribute is the largest log-odds, not
+                // the log-odds of the most probable base: with an uneven background
+                // a less probable base can score higher, and the look-ahead search
+                // needs a true upper bound or it prunes windows that would match.
+                let best = prob
                     .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                    .zip(bg.0.iter())
+                    .map(|(p, b)| (p / b).ln())
+                    .max_by(|a, b| a.partial_cmp(b).unwrap())
                     .unwrap();
-                *state = *state + (p / bg.0[i]).ln();
+                *state = *state + best;
                 Some(*state)
             })
             .collect();
@@ -467,50 +475,201 @@ impl<'a> Iterator for MotifSites<'a> {
     }
 }
 
-pub fn parse_meme(content: &str) -> Vec<DNAMotif> {
-    content
-        .split("MOTIF")
-        .skip(1)
-        .map(|s| {
-            let mut lines = s.lines();
-            let id = lines.next().unwrap().trim().to_string();
-            let mut iter = lines.skip_while(|x| !x.starts_with("letter-probability matrix"));
-            let n: usize = iter
-                .next()
-                .unwrap()
-                .split("w=")
-                .last()
-                .unwrap()
-                .split("nsites=")
-                .next()
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
-            let pwm = iter
-                .take(n)
-                .map(|x| {
-                    x.trim()
-                        .split_ascii_whitespace()
-                        .map(|v| v.parse().unwrap())
-                        .collect::<Vec<_>>()
-                        .try_into()
-                        .unwrap()
-                })
-                .collect();
-            DNAMotif {
-                id,
-                name: None,
-                family: None,
-                probability: pwm,
+/// Parse motifs from a string in MEME's minimal format.
+///
+/// A motif starts at a line whose first whitespace-delimited token is exactly
+/// `MOTIF`, so a motif whose own name contains `MOTIF` does not start a second
+/// one. Of the fields on the `letter-probability matrix` line only `w=` is
+/// read, and it is read as a token of its own: every other field of that line
+/// is optional in the format, so the text between two field names is not a
+/// reliable place to look for it.
+pub fn parse_meme(content: &str) -> Result<Vec<DNAMotif>, Error> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut motifs = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let mut header = lines[i].split_ascii_whitespace();
+        if header.next() != Some("MOTIF") {
+            i += 1;
+            continue;
+        }
+        let motif_line = i;
+        let id = header
+            .next()
+            .ok_or_else(|| parse_error(motif_line, "MOTIF line carries no identifier"))?
+            .to_string();
+        let name = header.next().map(|x| x.to_string());
+
+        // The matrix line of this motif, stopping at the next one so that a
+        // motif without a matrix is reported instead of borrowing the next
+        // motif's.
+        i += 1;
+        while i < lines.len()
+            && !lines[i].trim_start().starts_with("letter-probability matrix")
+            && !starts_motif(lines[i])
+        {
+            i += 1;
+        }
+        if i == lines.len() || starts_motif(lines[i]) {
+            return Err(parse_error(
+                motif_line,
+                &format!("motif {} has no letter-probability matrix", id),
+            ));
+        }
+        let width = parse_width(lines[i]).ok_or_else(|| {
+            parse_error(
+                i,
+                "letter-probability matrix line carries no readable w= field",
+            )
+        })?;
+        i += 1;
+
+        let mut probability = Vec::with_capacity(width);
+        while probability.len() < width {
+            if i == lines.len() || starts_motif(lines[i]) {
+                return Err(parse_error(
+                    motif_line,
+                    &format!(
+                        "motif {} declares w= {} but carries {} rows",
+                        id,
+                        width,
+                        probability.len()
+                    ),
+                ));
             }
+            let row = lines[i];
+            let row_line = i;
+            i += 1;
+            if row.trim().is_empty() {
+                continue;
+            }
+            probability.push(parse_probability_row(row, row_line)?);
+        }
+
+        motifs.push(DNAMotif {
+            id,
+            name,
+            family: None,
+            probability,
+        });
+    }
+    Ok(motifs)
+}
+
+fn starts_motif(line: &str) -> bool {
+    line.split_ascii_whitespace().next() == Some("MOTIF")
+}
+
+/// Read the `w=` field of a `letter-probability matrix` line. MEME writes
+/// `w= 19`, but `w=19` also occurs.
+fn parse_width(line: &str) -> Option<usize> {
+    let mut tokens = line.split_ascii_whitespace();
+    while let Some(token) = tokens.next() {
+        if let Some(rest) = token.strip_prefix("w=") {
+            return if rest.is_empty() {
+                tokens.next().and_then(|x| x.parse().ok())
+            } else {
+                rest.parse().ok()
+            };
+        }
+    }
+    None
+}
+
+fn parse_probability_row(line: &str, line_index: usize) -> Result<[f64; 4], Error> {
+    let values = line
+        .split_ascii_whitespace()
+        .map(|v| {
+            v.parse::<f64>()
+                .map_err(|_| parse_error(line_index, &format!("'{}' is not a number", v)))
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    let found = values.len();
+    values.try_into().map_err(|_: Vec<f64>| {
+        parse_error(
+            line_index,
+            &format!("expected 4 probabilities in A/C/G/T order, found {}", found),
+        )
+    })
+}
+
+fn parse_error(line_index: usize, message: &str) -> Error {
+    Error::new(
+        ErrorKind::InvalidData,
+        format!("line {}: {}", line_index + 1, message),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Of the fields on the matrix line only `w=` is required by MEME's
+    /// minimal format, and a motif's name may contain anything, `MOTIF`
+    /// included.
+    #[test]
+    fn parse_meme_reads_optional_fields_and_awkward_names() {
+        let content = "MEME version 4
+
+ALPHABET= ACGT
+
+MOTIF plain
+letter-probability matrix: alength= 4 w= 2 nsites= 20 E= 0
+0.7 0.1 0.1 0.1
+0.1 0.7 0.1 0.1
+
+MOTIF no_nsites_but_an_e
+letter-probability matrix: alength= 4 w= 2 E= 1e-9
+0.7 0.1 0.1 0.1
+0.1 0.7 0.1 0.1
+
+MOTIF A_MOTIF_IN_THE_NAME second_name
+letter-probability matrix: w=2
+0.7 0.1 0.1 0.1
+0.1 0.7 0.1 0.1
+";
+        let motifs = parse_meme(content).unwrap();
+        let ids: Vec<&str> = motifs.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["plain", "no_nsites_but_an_e", "A_MOTIF_IN_THE_NAME"]
+        );
+        assert_eq!(motifs[2].name.as_deref(), Some("second_name"));
+        for motif in &motifs {
+            assert_eq!(motif.size(), 2);
+            assert_eq!(motif.probability[0], [0.7, 0.1, 0.1, 0.1]);
+            assert_eq!(motif.probability[1], [0.1, 0.7, 0.1, 0.1]);
+        }
+    }
+
+    #[test]
+    fn parse_meme_reports_where_a_file_goes_wrong() {
+        let truncated = "MOTIF truncated
+letter-probability matrix: alength= 4 w= 3
+0.7 0.1 0.1 0.1
+0.1 0.7 0.1 0.1
+";
+        let err = parse_meme(truncated).unwrap_err().to_string();
+        assert!(
+            err.contains("truncated") && err.contains("2 rows"),
+            "unhelpful message: {}",
+            err
+        );
+
+        let three_columns = "MOTIF three_columns
+letter-probability matrix: alength= 4 w= 1
+0.7 0.1 0.2
+";
+        let err = parse_meme(three_columns).unwrap_err().to_string();
+        assert!(err.contains("line 3") && err.contains("found 3"), "{}", err);
+
+        let no_width = "MOTIF no_width
+letter-probability matrix: alength= 4 nsites= 20
+0.7 0.1 0.1 0.1
+";
+        let err = parse_meme(no_width).unwrap_err().to_string();
+        assert!(err.contains("w="), "{}", err);
+    }
 
     #[test]
     fn it_works() {
@@ -555,6 +714,71 @@ letter-probability matrix: alength= 4 w= 11 nsites= 14 E= 3.2e-035
             .collect::<Vec<_>>();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].log10_p_value.is_none());
+    }
+
+    #[test]
+    fn look_ahead_bound_uses_the_best_scoring_base() {
+        // A GC-rich background, as ArchR's own peak background is, and a motif whose
+        // last two positions prefer G weakly. G is the most probable base there, but
+        // because G is common in the background it is not the best-scoring one: A is.
+        let bg = BackgroundProb([0.1, 0.4, 0.4, 0.1]);
+        let motif = DNAMotif {
+            id: "weak_tail".to_string(),
+            name: None,
+            family: None,
+            probability: vec![
+                [0.90, 0.04, 0.03, 0.03],
+                [0.03, 0.90, 0.04, 0.03],
+                [0.03, 0.04, 0.90, 0.03],
+                [0.30, 0.10, 0.35, 0.25],
+                [0.30, 0.10, 0.35, 0.25],
+            ],
+        };
+        let scanner = motif.to_scanner(bg);
+        let n = scanner.motif.size();
+        let seq: &[u8] = b"ACGAAACGTTACGGGACGATACGCCGTTAGCATACGAT";
+
+        // The score of the window at `start`, straight from the definition.
+        let score_at = |start: usize| -> f64 {
+            (0..n)
+                .map(|i| {
+                    let j = match seq[start + i] {
+                        b'A' => 0,
+                        b'C' => 1,
+                        b'G' => 2,
+                        b'T' => 3,
+                        c => panic!("invalid nucleotide: {}", c as char),
+                    };
+                    (scanner.motif.probability[i][j] / scanner.background.0[j]).ln()
+                })
+                .sum()
+        };
+
+        // The look-ahead bound only prunes windows that cannot reach the threshold,
+        // so the scan must find exactly the windows that score above it. With the
+        // bound built from the most probable base instead of the best-scoring one it
+        // is not an upper bound, and windows that do reach the threshold are lost.
+        let mut found_any = false;
+        for pvalue in [1e-1_f64, 1e-2, 1e-3] {
+            let thres = scanner.cdf.prob_inverse(1.0 - pvalue);
+            let expected: Vec<usize> = (0..=seq.len() - n)
+                .filter(|&start| score_at(start) >= thres)
+                .collect();
+            let hits: Vec<usize> = scanner
+                .find(seq, pvalue, false)
+                .map(|hit| hit.position)
+                .collect();
+            assert_eq!(hits, expected, "p-value {}, threshold {}", pvalue, thres);
+            for position in &hits {
+                let hit = scanner
+                    .find(&seq[*position..*position + n], pvalue, false)
+                    .next()
+                    .unwrap();
+                assert!((hit.score - score_at(*position)).abs() < 1e-12);
+            }
+            found_any |= !expected.is_empty();
+        }
+        assert!(found_any, "the test sequence must contain at least one hit");
     }
 
     #[test]
