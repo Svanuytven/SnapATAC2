@@ -6,6 +6,7 @@ import numpy as np
 import scipy.sparse as ss
 
 import snapatac2._snapatac2 as internal
+from snapatac2._utils import is_anndata
 
 def smooth(
     adata: internal.AnnData | internal.AnnDataSet | ss.spmatrix,
@@ -53,9 +54,11 @@ def smooth(
     """
  
     if distances is None: distances = "distances"
-    if isinstance(str, distances): distances = adata.obsp[distances] 
-    data = adata.X[:] if isinstance(internal.AnnData, adata) or isinstance(internal.AnnDataSet, adata) else adata
-    data = data * make_diffuse_operator(distances)
+    if isinstance(distances, str): distances = adata.obsp[distances]
+    data = adata.X[:] if is_anndata(adata) else adata
+    # The operator is row-stochastic over cells, so it multiplies from the left:
+    # each cell becomes the weighted average of its neighbours' values.
+    data = make_diffuse_operator(distances) @ data
     if inplace:
         adata.X = data
     else:
