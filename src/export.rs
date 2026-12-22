@@ -178,7 +178,13 @@ fn get_coverage_helper<A: SnapData>(
                     .or_insert(vec![0.0; region.len() as usize]);
 
                 frags.iter().for_each(|(_, f)| {
+                    // The total is the group's library size, the denominator of the
+                    // per-million scaling below, so it counts every fragment of the
+                    // group. Only the track itself is restricted to the region.
                     *total += f.len();
+                    if f.chrom() != region.chrom() {
+                        return;
+                    }
                     let start =
                         f.start().max(region.start()).saturating_sub(region.start()) as usize;
                     let end = f.end().min(region.end()).saturating_sub(region.start()) as usize;
