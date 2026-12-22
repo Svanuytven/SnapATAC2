@@ -5,10 +5,13 @@
 ### Features:
 
   - Add `tl.pseudobulk`, which splits each group of cells into pseudobulk replicates following the rules of ArchR's `.identifyGroupsForPseudoBulk`: every sample with enough cells becomes a replicate, groups with too few such samples merge their remaining cells into the missing replicates, and groups with too few cells altogether get overlapping replicates. Where ArchR leaves the replicates of a group lopsided, the sizes are evened out: a group with no usable samples has its cells dealt into disjoint replicates rather than sampled down to `min_cells`, and cells moved out of a passing sample are enough to make the replicates equal rather than exactly `min_cells`. It writes a cell by replicate matrix to `obsm`, because a cell can belong to two overlapping replicates, and a replicate table to `uns`. Reproducible peak calling needs this.
+  - `tl.macs3` gains `reproducibility`, which sets how many replicates a peak must be called in: a count, a fraction of the replicates, `"majority"` or `"all"`. The default of 2 is ArchR's.
+  - Peak tables from `tl.macs3(replicate=...)` gain an `n_replicates` column, the number of replicates each peak was called in.
   - Add `ex.pseudobulk_coverage`, which stores a 1 bp Tn5 insertion track for each replicate and each group of `tl.pseudobulk`. Replicates that share no cell are written in one pass over the fragments. A region of a stored track is read without touching the fragments, which takes 1.2 ms where reading the fragments of an 8 million fragment dataset takes 2.3 s.
 
 ### Breaking Changes:
 
+  - `tl.macs3(replicate=...)` used to keep only peaks called in *every* replicate. It now keeps those called in `reproducibility` of them, 2 by default, so it returns more peaks. Requiring every replicate gets stricter as replicates are added, so groups split into different numbers of pseudobulks were held to different standards. Pass `reproducibility="all"` for the old behaviour.
   - igraph is now an optional dependency, as it is GPL-licensed.
     Install it with `pip install snapatac2[leiden]` to use `tl.leiden`, `tl.leiden_sweep`, `tl.aggregate_cells`, `tl.pagerank` and `pp.select_features` with `max_iter > 1`.
   - `pl.coverage` now counts Tn5 insertions, both ends of a paired fragment and the 5' end of a single-end read, in bins of `bin_size` base pairs, as Signac and ArchR do, instead of the span between the two ends of each fragment at single-base resolution. It normalizes to insertions per million insertions of the group, set by the new `normalization` argument. The new `bin_size` argument defaults to 100; pass `bin_size=1` for the old resolution.

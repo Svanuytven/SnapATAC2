@@ -4,7 +4,58 @@ from pathlib import Path
 from snapatac2._snapatac2 import AnnData, AnnDataSet
 import snapatac2._snapatac2 as _snapatac2
 import logging
+from math import ceil
 from snapatac2.genome import Genome
+
+
+def _resolve_reproducibility(reproducibility, n_replicates: int) -> int:
+    """Turn `reproducibility` into the number of replicates a peak must be in.
+
+    ArchR takes an R expression in `n` and runs it through
+    `eval(parse(text = reproducibility))` (`R/ReproduciblePeakSet.R`, line 697).
+    This takes a count, a fraction or a word instead, so nothing is evaluated.
+    """
+    if n_replicates == 0:
+        return 0
+    if isinstance(reproducibility, str):
+        if reproducibility == "all":
+            return n_replicates
+        if reproducibility == "majority":
+            return n_replicates // 2 + 1
+        raise ValueError(
+            "reproducibility must be a count, a fraction, 'all' or 'majority', "
+            f"got {reproducibility!r}"
+        )
+    if isinstance(reproducibility, bool):
+        raise ValueError(f"reproducibility must be a number, got {reproducibility!r}")
+    if isinstance(reproducibility, int):
+        if reproducibility < 1:
+            raise ValueError(
+                f"reproducibility must be at least 1 replicate, got {reproducibility}"
+            )
+        wanted = reproducibility
+    elif isinstance(reproducibility, float):
+        if not 0 < reproducibility <= 1:
+            raise ValueError(
+                f"a fractional reproducibility must be in (0, 1], got {reproducibility}"
+            )
+        wanted = ceil(reproducibility * n_replicates)
+    else:
+        raise TypeError(
+            f"reproducibility must be an int, a float or a str, got {type(reproducibility)}"
+        )
+    if wanted > n_replicates:
+        # One replicate is ArchR's own exception: it skips the filter entirely
+        # rather than warn, so say nothing there either.
+        if n_replicates > 1:
+            logging.warning(
+                "reproducibility asks for %d replicates but there are %d, so a peak "
+                "must be in every one of them.",
+                wanted,
+                n_replicates,
+            )
+        return n_replicates
+    return wanted
 
 
 def macs3(
@@ -16,6 +67,7 @@ def macs3(
     broad_cutoff: float = 0.1,
     replicate: str | list[str] | None = None,
     replicate_qvalue: float | None = None,
+    reproducibility: int | float | str = 2,
     max_frag_size: int | None = None,
     selections: set[str] | None = None,
     nolambda: bool = False,
@@ -63,6 +115,13 @@ def macs3(
         Replicate key in `adata.obs`, one replicate label per cell, or None.
     replicate_qvalue : float | None
         MACS3 q-value cutoff for replicate-level calls. If None, reuse `qvalue`.
+    reproducibility : int | float | str
+        How many replicates a peak must be called in to be kept, as a count, as
+        a fraction of the replicates in `(0, 1]`, or as `"majority"`
+        (`n // 2 + 1`) or `"all"`. Ignored when `replicate` is None. The default
+        of 2 is ArchR's. Before SnapATAC2 2.11 this was always `"all"`, which
+        gets stricter as replicates are added, so groups split into different
+        numbers of pseudobulks were held to different standards.
     max_frag_size : int | None
         Maximum fragment size retained for peak calling. If None, use all
         fragments.
@@ -207,7 +266,12 @@ def macs3(
                     others.append(peakdetect.peaks)
 
                 logging.getLogger().setLevel(logging.INFO)  # enable logging
-                return _snapatac2.find_reproducible_peaks(merged, others, blacklist)
+                return _snapatac2.find_reproducible_peaks(
+                    merged,
+                    others,
+                    blacklist,
+                    _resolve_reproducibility(reproducibility, len(others)),
+                )
             finally:
                 tempfile.tempdir = original_tempdir
 

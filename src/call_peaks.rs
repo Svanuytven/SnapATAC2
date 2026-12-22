@@ -73,12 +73,32 @@ pub fn py_merge_peaks<'py>(
     )?))
 }
 
+/// Count the replicates a peak was called in, or None if it is dropped.
+///
+/// ArchR keeps a peak found in `reproducibility` of the replicates
+/// (`R/ReproduciblePeakSet.R`, line 697). Requiring every replicate, as this
+/// module used to, gets stricter as replicates are added, so groups split into
+/// different numbers of pseudobulks end up held to different standards.
+fn count_replicates<B: BEDLike>(
+    peak: &B,
+    blacklist: &GIntervalMap<()>,
+    replicates: &[GIntervalMap<()>],
+    min_replicates: usize,
+) -> Option<u32> {
+    if blacklist.is_overlapped(peak) {
+        return None;
+    }
+    let n = replicates.iter().filter(|x| x.is_overlapped(peak)).count();
+    (n >= min_replicates).then_some(n as u32)
+}
+
 #[pyfunction]
-#[pyo3(signature = (peaks, replicates, blacklist=None))]
+#[pyo3(signature = (peaks, replicates, blacklist=None, min_replicates=None))]
 pub fn find_reproducible_peaks<'py>(
     peaks: &Bound<'py, PyAny>,
     replicates: Vec<Bound<'py, PyAny>>,
     blacklist: Option<PathBuf>,
+    min_replicates: Option<usize>,
 ) -> Result<PyDataFrame> {
     let black: GIntervalMap<_> = if let Some(black) = blacklist {
         Reader::new(utils::open_file_for_read(black), None)
@@ -95,25 +115,38 @@ pub fn find_reproducible_peaks<'py>(
         })
         .collect::<Vec<_>>();
 
+    // None keeps the old rule, every replicate, for any caller that does not ask.
+    let min_replicates = min_replicates.unwrap_or(replicates.len());
+    ensure!(
+        min_replicates <= replicates.len(),
+        "min_replicates is {} but {} replicates were given",
+        min_replicates,
+        replicates.len(),
+    );
+
     if let Ok(peaks) = get_narrow_peaks(peaks) {
-        Ok(PyDataFrame(narrow_peak_to_dataframe(
-            peaks
-                .into_iter()
-                .filter(|x| {
-                    !black.is_overlapped(x) && replicates.iter().all(|y| y.is_overlapped(x))
-                })
-                .collect::<Vec<_>>(),
-        )?))
+        let kept: Vec<_> = peaks
+            .into_iter()
+            .filter_map(|x| {
+                count_replicates(&x, &black, &replicates, min_replicates).map(|n| (x, n))
+            })
+            .collect();
+        let counts: Vec<u32> = kept.iter().map(|(_, n)| *n).collect();
+        let mut df = narrow_peak_to_dataframe(kept.into_iter().map(|(x, _)| x))?;
+        df.with_column(Column::new("n_replicates".into(), counts))?;
+        Ok(PyDataFrame(df))
     } else {
         let peaks = get_broad_peaks(peaks)?;
-        Ok(PyDataFrame(broad_peak_to_dataframe(
-            peaks
-                .into_iter()
-                .filter(|x| {
-                    !black.is_overlapped(x) && replicates.iter().all(|y| y.is_overlapped(x))
-                })
-                .collect::<Vec<_>>(),
-        )?))
+        let kept: Vec<_> = peaks
+            .into_iter()
+            .filter_map(|x| {
+                count_replicates(&x, &black, &replicates, min_replicates).map(|n| (x, n))
+            })
+            .collect();
+        let counts: Vec<u32> = kept.iter().map(|(_, n)| *n).collect();
+        let mut df = broad_peak_to_dataframe(kept.into_iter().map(|(x, _)| x))?;
+        df.with_column(Column::new("n_replicates".into(), counts))?;
+        Ok(PyDataFrame(df))
     }
 }
 
