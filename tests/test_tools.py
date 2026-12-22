@@ -1,4 +1,5 @@
 import snapatac2 as snap
+import snapatac2._snapatac2 as sa
 
 import numpy as np
 import anndata as ad
@@ -225,3 +226,53 @@ def test_spectral():
     sp2 = snap.tl.spectral(data, random_state=0, inplace=False)[0]
     np.testing.assert_array_equal(sp1, sp2)
  
+def _coverage_test_data(tmp_path, file=None):
+    """Two cells, two chromosomes, fragments at identical coordinates on both.
+
+    chr1 carries a 50 bp fragment in group A only; chr2 carries a 100 bp fragment
+    in both groups, at the same coordinates as the chr1 one.
+    """
+    fragment_file = tmp_path / "coverage.tsv"
+    fragment_file.write_text(
+        "chr1\t1000\t1050\tAAACCC\t1\n"
+        "chr2\t1000\t1100\tAAACCC\t1\n"
+        "chr1\t2000\t2100\tCCCAAA\t1\n"
+        "chr2\t1000\t1100\tCCCAAA\t1\n"
+    )
+    data = snap.pp.import_fragments(
+        str(fragment_file),
+        chrom_sizes={"chr1": 10000, "chr2": 10000},
+        file=file,
+        min_num_fragments=0,
+        sorted_by_barcode=False,
+    )
+    groups = ["A" if b == "AAACCC" else "B" for b in data.obs_names]
+    return data, groups
+
+@pytest.mark.parametrize("backed", [False, True])
+def test_coverage_ignores_other_chromosomes(tmp_path, backed):
+    """get_coverage must count only fragments on the region's own chromosome.
+
+    Without the chromosome check in `get_coverage_helper` every fragment of the
+    dataset is clipped into the window, so the same window on chr1 and chr2 gives
+    the same track and group B gets signal where it has no chr1 fragment at all.
+    """
+    data, groups = _coverage_test_data(
+        tmp_path, file=h5ad(Path(tmp_path)) if backed else None)
+
+    cov = sa.get_coverage(data, "chr1:1000-1100", groups)
+
+    # Counts are divided by the group's total fragment length in bases / 1e6,
+    # over the whole dataset: A has 50 + 100, B has 100 + 100.
+    expected_a = np.array([1.0] * 50 + [0.0] * 50) / ((50 + 100) / 1e6)
+    np.testing.assert_allclose(cov["A"], expected_a)
+    np.testing.assert_allclose(cov["B"], np.zeros(100))
+
+    # The defect's signature: the same window on another chromosome gave an
+    # identical track.
+    cov2 = sa.get_coverage(data, "chr2:1000-1100", groups)
+    assert not np.allclose(cov["A"], cov2["A"])
+    assert not np.allclose(cov["B"], cov2["B"])
+
+    if backed:
+        data.close()
