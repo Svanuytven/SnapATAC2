@@ -2,6 +2,11 @@
 
 ## Nightly (unreleased)
 
+### Features:
+
+  - Add `tl.pseudobulk`, which splits each group of cells into pseudobulk replicates following the rules of ArchR's `.identifyGroupsForPseudoBulk`: every sample with enough cells becomes a replicate, groups with too few such samples merge their remaining cells into the missing replicates, and groups with too few cells altogether get overlapping replicates. It writes a cell by replicate matrix to `obsm`, because a cell can belong to two overlapping replicates, and a replicate table to `uns`. Reproducible peak calling needs this.
+  - Add `ex.pseudobulk_coverage`, which stores a 1 bp Tn5 insertion track for each replicate and each group of `tl.pseudobulk`. Replicates that share no cell are written in one pass over the fragments.
+
 ### Breaking Changes:
 
   - igraph is now an optional dependency, as it is GPL-licensed.

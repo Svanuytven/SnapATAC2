@@ -242,3 +242,188 @@ def export_coverage(
         selections, blacklist, normalization, include_for_norm, exclude_for_norm, min_frag_length,
         max_frag_length, smooth_base, compression, compression_level, tempdir, n_jobs,
     )
+
+def pseudobulk_coverage(
+    adata: internal.AnnData | internal.AnnDataSet,
+    key: str = "pseudobulk",
+    *,
+    groupby: str | list[str] | None = None,
+    blacklist: Path | None = None,
+    out_dir: Path = "./",
+    prefix: str = "",
+    suffix: str = ".bw",
+    compression: Literal["gzip", "zstandard"] | None = None,
+    compression_level: int | None = None,
+    tempdir: Path | None = None,
+    n_jobs: int = 8,
+) -> dict[str, Path]:
+    """Store 1 bp insertion coverage for each pseudobulk replicate and group.
+
+    Writes one track per replicate of :func:`snapatac2.tl.pseudobulk`, for peak
+    calling and footprinting, and one per group, for browser tracks. Group
+    tracks are separate because replicates are capped at `max_cells` and can
+    overlap, so their union is neither all of the group's cells nor a clean
+    sum.
+
+    The tracks hold raw Tn5 insertion counts at 1 bp, both ends of a paired
+    fragment and the 5' end of a single-end read, with no normalization and no
+    fragment-length filter, so that a later step can normalize them as it needs.
+    Use :func:`snapatac2.ex.export_coverage` instead to choose those settings.
+
+    Replicates that share no cell are written in one pass over the fragments, so
+    a run whose replicates come from different samples reads the fragments twice:
+    once for the replicates and once for the groups.
+
+    Anti-Patterns
+    -------------
+    - Do NOT add two replicate tracks together to get a group track. Replicates
+      can share cells, and cells dropped by `max_cells` or `max_fragments` are
+      in neither.
+    - Do NOT normalize these tracks before calling peaks. MACS3 needs counts.
+
+    Parameters
+    ----------
+    adata
+        Annotated data object that :func:`snapatac2.tl.pseudobulk` has run on.
+    key
+        Key of `obsm` and `uns` holding the replicates.
+    groupby
+        Group of each cell, as a key of `adata.obs` or one label per cell, used
+        for the group tracks. If None, a group track covers the union of that
+        group's replicates, which leaves out the cells those replicates dropped.
+        Pass the same value as :func:`snapatac2.tl.pseudobulk` to cover every
+        cell of the group.
+    blacklist
+        BED file of regions to leave out.
+    out_dir
+        Directory the files are written to.
+    prefix, suffix
+        Added before and after each track's name. The suffix decides the format.
+    compression
+        Compression of the output files, inferred from `suffix` when None.
+    compression_level
+        Compression level.
+    tempdir
+        Directory for temporary files.
+    n_jobs
+        Number of threads. -1 or 0 uses all cores.
+
+    Returns
+    -------
+    dict[str, pathlib.Path]
+        Track file of each replicate and each group, by name. The replicate
+        table in `uns[key]` gains a `coverage_file` column holding the same
+        paths as text.
+
+    Examples
+    --------
+    >>> import snapatac2 as snap
+    >>> adata = snap.read(snap.datasets.pbmc5k(type="annotated_h5ad"), backed=None)
+    >>> snap.tl.pseudobulk(adata, groupby="cell_type", sample_key=None)
+    >>> files = snap.ex.pseudobulk_coverage(adata, out_dir="tracks")
+
+    See Also
+    --------
+    :func:`snapatac2.tl.pseudobulk`
+    :func:`snapatac2.ex.export_coverage`
+    """
+    import numpy as np
+    import scipy.sparse as ss
+
+    if key not in adata.obsm:
+        raise KeyError(
+            f"'{key}' is not in adata.obsm. Run `tl.pseudobulk` first, or pass "
+            "the key it wrote."
+        )
+    table = adata.uns[key]
+    names = [str(x) for x in table["replicate"]]
+    groups = [str(x) for x in table["group"]]
+
+    membership = ss.csc_matrix(adata.obsm[key])
+    if membership.shape[1] != len(names):
+        raise ValueError(
+            f"adata.obsm['{key}'] has {membership.shape[1]} replicates but "
+            f"adata.uns['{key}'] has {len(names)} rows"
+        )
+    members = [
+        membership.indices[membership.indptr[j] : membership.indptr[j + 1]]
+        for j in range(len(names))
+    ]
+
+    settings = dict(
+        bin_size=1,
+        normalization=None,
+        counting_strategy="insertion",
+        min_frag_length=None,
+        max_frag_length=None,
+        blacklist=blacklist,
+        out_dir=out_dir,
+        prefix=prefix,
+        suffix=suffix,
+        compression=compression,
+        compression_level=compression_level,
+        tempdir=tempdir,
+        n_jobs=n_jobs,
+    )
+
+    # Replicates that share no cell can be written in one pass, because then
+    # each cell carries at most one label.
+    batches: list[tuple[np.ndarray, list[int]]] = []
+    for j, cells in enumerate(members):
+        for taken, columns in batches:
+            if not taken[cells].any():
+                taken[cells] = True
+                columns.append(j)
+                break
+        else:
+            taken = np.zeros(adata.n_obs, dtype=bool)
+            taken[cells] = True
+            batches.append((taken, [j]))
+
+    files: dict[str, str] = {}
+    for _, columns in batches:
+        labels = np.full(adata.n_obs, "", dtype=object)
+        for j in columns:
+            labels[members[j]] = names[j]
+        files.update(
+            export_coverage(
+                adata,
+                groupby=list(labels),
+                selections=[names[j] for j in columns],
+                **settings,
+            )
+        )
+
+    if groupby is None:
+        labels = np.full(adata.n_obs, "", dtype=object)
+        for j, group in enumerate(groups):
+            labels[members[j]] = group
+    else:
+        if isinstance(groupby, str):
+            groupby = adata.obs[groupby]
+        labels = np.asarray(groupby, dtype=object)
+        if labels.size != adata.n_obs:
+            raise ValueError(
+                f"groupby has {labels.size} labels but adata has {adata.n_obs} cells"
+            )
+    files.update(
+        export_coverage(
+            adata,
+            groupby=list(labels),
+            selections=sorted(set(groups)),
+            **settings,
+        )
+    )
+
+    # `export_coverage` hands back Path objects; the table stores their text.
+    paths = [str(files.get(name, "")) for name in names]
+    if hasattr(table, "with_columns"):  # polars
+        import polars
+        adata.uns[key] = table.with_columns(
+            polars.Series("coverage_file", paths, dtype=polars.Utf8)
+        )
+    else:  # pandas
+        table = table.copy()
+        table["coverage_file"] = paths
+        adata.uns[key] = table
+    return files
