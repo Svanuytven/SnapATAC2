@@ -850,8 +850,12 @@ impl<'a> TSSe<'a> {
                 .find(&ins)
                 .for_each(|(promoter, is_fwd)| {
                     overlapped = true;
+                    // Both strands count from the window's end. Its start is
+                    // clamped at 0 for a TSS within `window_size` of the
+                    // chromosome start, and counting from there would shift
+                    // that TSS's whole profile off its centre.
                     let pos = if *is_fwd {
-                        ins.start() - promoter.start()
+                        ins.start() + self.promoters.len() as u64 - promoter.end()
                     } else {
                         promoter.end() - 1 - ins.start()
                     };

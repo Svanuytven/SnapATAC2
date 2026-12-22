@@ -173,7 +173,8 @@ fn read_gff<R: BufRead>(input: R, name_key: &str, id_key: &str) -> Result<Annota
 ///
 /// Returns three tables: genes as `chrom, start, end, strand, gene_name,
 /// gene_id`, one row per gene id pooled over its transcripts; exons as `chrom,
-/// start, end`; and TSS as `chrom, position, name`, one row per transcript.
+/// start, end, gene_name`, the name falling back to the gene id as it does for
+/// genes; and TSS as `chrom, position, name`, one row per transcript.
 /// Coordinates are 0-based and half-open, as everywhere else in this package.
 #[pyfunction]
 #[pyo3(signature = (filename, gene_name_key="gene_name", gene_id_key="gene_id"))]

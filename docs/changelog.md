@@ -12,6 +12,9 @@
   - `tl.macs3` gains `reproducibility`, which sets how many replicates a peak must be called in: a count, a fraction of the replicates, `"majority"` or `"all"`. The default of 2 is ArchR's.
   - Peak tables from `tl.macs3(replicate=...)` gain an `n_replicates` column, the number of replicates each peak was called in.
   - Add `ex.pseudobulk_coverage`, which stores a 1 bp Tn5 insertion track for each replicate and each group of `tl.pseudobulk`. Replicates that share no cell are written in one pass over the fragments. A region of a stored track is read without touching the fragments, which takes 1.2 ms where reading the fragments of an 8 million fragment dataset takes 2.3 s.
+  - Add `pl.browser_tracks`, which is ArchR's `plotBrowserTrack`: Tn5 insertion coverage of each group on one shared scale, with peak sets, genes and highlighted regions under it, as a Matplotlib figure whose PDF keeps its text editable. Given the tracks of `ex.pseudobulk_coverage` it reads only the region, not the fragments. It counts insertions at both ends of each fragment, where ArchR's track counts the cells with a fragment start in each tile; it uses every cell, where ArchR draws 500 per group without a seed, and `max_cells` draws a seeded subsample instead; and it scales to insertions per million by default, with `normalize="tss"` for ArchR's scaling. On ArchR's test data its counts equal ArchR's insertions in all 6,012 tiles of the CD3E and MS4A1 tracks, and its TSS scaling equals ArchR's for every group.
+  - `metrics.tsse` also writes `obs["n_tss_insertions"]`, each cell's Tn5 insertions within 50 bp of a TSS. This is ArchR's `ReadsInTSS`, equal to it for all 127 cells of ArchR's test data, and what `pl.browser_tracks(normalize="tss")` divides by.
+  - The exon table of `read_gene_annotation` gains a `gene_name` column, so that each exon can be drawn with its gene.
 
 ### Breaking Changes:
   - `tl.pseudobulk` draws an overlapping replicate's cells without replacement, so it holds the `min_cells` cells it was asked for. ArchR draws them with replacement and collapses the duplicates, which left a 45-cell group asked for two replicates of 40 with 26 and 27. A group of `min_cells` cells or fewer now gets one replicate of all of them and a warning, since every draw would be the whole group.
@@ -32,6 +35,8 @@
   - Fix `tl.reproducible_peaks` leaving `peak` at `half_width` when a summit within `half_width` of position 0 clamped the start, so `start + peak` no longer named the summit.
   - Fix `nonoverlapping_peak_indices` letting a NaN rank win a contest, since it compares equal to every other rank.
   - `tl.pseudobulk` warns when `max_fragments` leaves a replicate with no cell at all, instead of dropping it silently.
+  - Fix `pl.coverage` aborting the interpreter on a region it cannot read, and returning nothing for one whose end is not after its start; both now raise.
+  - Fix `metrics.tsse` misplacing the profile of a plus-strand TSS within 2 kb of the start of its chromosome. The window's start was clamped at 0 and positions were counted from it, which moved that TSS's insertions off the centre of the profile. The main chromosomes of hg38 and mm10 have no such TSS; chrM has several, and `tsse` leaves chrM out by default.
 
   - Fix `tl.spectral` with `sample_size` returning complex-valued embeddings with NumPy >= 2.5, which crashed on backed AnnData.
   - Fix `pl.coverage` counting fragments from every chromosome, not just the one the region is on, which gave the same track for the same window on any chromosome.
