@@ -13,28 +13,22 @@ import numpy as np
 # group name: obs values are text, and no text label starts with a NUL byte.
 _EXCLUDED = "\x00excluded"
 
-# ArchR's colours for the two strands in its gene track (`R/ArchRBrowser.R`,
-# `.geneTracks`, `colorMinus` and `colorPlus`).
-_PLUS = "#ee2c2c"
-_MINUS = "#1c86ee"
-_HIGHLIGHT = "#cd2626"
-
 # Signac's colours (`R/visualization.R`): `AnnotationPlot` maps the strand levels
 # "+" and "-" to darkblue and darkgreen, `PeakPlot` draws dimgrey, and
 # `CoverageTrack` highlights in grey at alpha 0.2.
-_SIGNAC_PLUS = "#00008b"
-_SIGNAC_MINUS = "#006400"
-_SIGNAC_PEAK = "#696969"
-_SIGNAC_HIGHLIGHT = "#bebebe"
+_PLUS = "#00008b"
+_MINUS = "#006400"
+_PEAK = "#696969"
+_SHADE = "#bebebe"
 
-# Heights of the coverage, peak and gene panels. ArchR's figure puts peaks above
-# genes; Signac's `CombineTracks` call puts genes above peaks at 3 to 1.
-_HEIGHTS = {"archr": (10, 1.5, 4), "signac": (10, 1, 3)}
+# Heights of the coverage, gene and peak panels, top to bottom, as Signac's
+# `CoveragePlot` hands them to `CombineTracks`.
+_HEIGHTS = (10, 3, 1)
 
 # A smoothed track is drawn from at most this many points per group.
 _MAX_POINTS = 4000
 
-# ggplot2's sizes, to draw Signac's look at the size its figures come out. A
+# ggplot2's sizes, to draw Signac's layout at the size its figures come out. A
 # font or text size in mm is multiplied by `.pt` (72.27 / 25.4) to give points,
 # and so is a line width, but R draws a line width of 1 as 1/96 inch, so a
 # linewidth of 1 mm comes out 2.13 pt wide.
@@ -400,13 +394,11 @@ def _hue_pal(n: int) -> list[str]:
     return out
 
 
-def _palette(palette, every: list[str], show: list[str], style: str = "archr") -> dict:
+def _palette(palette, every: list[str], show: list[str]) -> dict:
     """A colour per drawn group, keyed on all groups so a colour never moves.
 
-    Signac's look takes ggplot2's hue palette over all groups, as `CoverageTrack`
-    does. ArchR's look takes Matplotlib's `tab10`, or past ten groups `tab20`
-    with its strong colours before its pale ones, since `tab20` pairs each
-    colour with a paler copy and neighbouring groups would otherwise look alike.
+    The default is ggplot2's hue palette over every group, which is how Signac's
+    `CoverageTrack` colours its tracks.
     """
     import matplotlib
 
@@ -415,15 +407,7 @@ def _palette(palette, every: list[str], show: list[str], style: str = "archr") -
         if missing:
             raise ValueError(f"palette has no colour for {', '.join(missing)}.")
         return {g: palette[g] for g in show}
-    if palette is not None:
-        cycle = list(palette)
-    elif style == "signac":
-        cycle = _hue_pal(len(every))
-    elif len(every) <= 10:
-        cycle = list(matplotlib.colormaps["tab10"].colors)
-    else:
-        colors = matplotlib.colormaps["tab20"].colors
-        cycle = list(colors[0::2]) + list(colors[1::2])
+    cycle = list(palette) if palette is not None else _hue_pal(len(every))
     cycle = [matplotlib.colors.to_hex(c) for c in cycle]
     return {g: cycle[every.index(g) % len(cycle)] for g in show}
 
@@ -596,20 +580,21 @@ def browser_tracks(
 ):
     """Plot genome browser tracks of grouped cells over one region.
 
-    Tn5 insertion coverage of each group on one shared scale, with called peaks
-    and genes, as ArchR's `plotBrowserTrack` and Signac's `CoveragePlot` draw
-    it. The figure is Matplotlib's, and a PDF keeps its text editable. Install
-    ``matplotlib`` before calling it.
+    Tn5 insertion coverage of each group on one shared scale, with genes and
+    called peaks under it, as ArchR's `plotBrowserTrack` and Signac's
+    `CoveragePlot` draw it. The figure is Matplotlib's, and a PDF keeps its text
+    editable. Install ``matplotlib`` before calling it.
 
-    Two looks, over the same insertion counts and normalization:
+    The layout is Signac's whatever the `style`: filled coverage in panels that
+    touch, group names in strips on the left, the shared range in the axis
+    title, genes with strand arrows above the peaks, and ggplot2's colours,
+    fonts and line widths. `style` sets how the coverage is summed, over the
+    same insertion counts and normalization:
 
     - ``style="signac"`` (default) is Signac's: each base's insertions summed
-      over a window of `bin_size` bp sliding along the region, drawn as filled
-      areas in panels that touch, with group names in strips on the left,
-      genes above peaks, gene bodies carrying strand arrows, and ggplot2's
-      colours, fonts and line widths.
+      over a window of `bin_size` bp sliding along the region.
     - ``style="archr"`` is ArchR's: insertions in fixed tiles of `bin_size` bp,
-      drawn as bars, with peaks above genes and the region as a title.
+      each drawn flat across its tile.
 
     Coverage counts insertions, both ends of a paired fragment and the 5' end of
     a single-end read, as :func:`~snapatac2.pl.coverage` does. With `tracks`
@@ -636,14 +621,16 @@ def browser_tracks(
     - The default normalization is insertions per million insertions of the
       group. `normalize="tss"` is ArchR's default, `10^4 / ` the group's summed
       insertions near TSSs, and reproduces its scaling.
+    - The layout is Signac's, so ArchR's region title, group names on the
+      right and peaks above genes are not drawn.
 
     Differences from Signac
     -----------------------
     - Signac divides each group by its cells times their mean count in the
       peak matrix (`nCount`), and multiplies by the median of that factor over
       every group of `group.by` (`ApplyMatrixByGroup`), so its unit depends on
-      the other groups in the object. `normalize` applies here as in ArchR's
-      look.
+      the other groups in the object. `normalize` applies here, in either
+      style.
     - Signac draws 3,000 randomly sampled positions, which can miss a narrow
       peak in a wide region. Here each track is thinned to at most 4,000
       points by keeping the maximum of each stretch of bases, so no peak is lost
@@ -705,10 +692,8 @@ def browser_tracks(
         path, or the first two frames of
         :func:`~snapatac2.read_gene_annotation`. None draws no gene panel.
     highlight
-        Regions to shade, each as `region` is given, or as a ``(start, end)``
-        pair on the drawn chromosome: across the coverage with
-        ``style="signac"``, as Signac does, and across every panel with
-        ``style="archr"``.
+        Regions to shade across the coverage, as Signac does, each as `region`
+        is given, or as a ``(start, end)`` pair on the drawn chromosome.
     bin_size
         Width in base pairs over which insertions are summed: a window sliding
         along the region with ``style="signac"`` (Signac's `window`), fixed
@@ -729,15 +714,14 @@ def browser_tracks(
         group draws its own, so adding a group to the figure changes no other.
     palette
         Colour of each group, as a dict or a sequence in the order of all
-        groups. Default: ggplot2's hue palette with ``style="signac"``,
-        Matplotlib's `tab10` (`tab20` past ten groups) with ``style="archr"``,
-        keyed on every group in `groupby`, so a group keeps its colour when
-        others are left out.
+        groups. Default: ggplot2's hue palette, keyed on every group in
+        `groupby`, so a group keeps its colour when others are left out.
     height_ratios
-        Heights of the coverage, peak and gene panels. None takes the style's
-        own: 10, 1 and 3 for Signac's, 10, 1.5 and 4 for ArchR's.
+        Heights of the coverage, gene and peak panels, top to bottom. None is
+        Signac's: 10, 3 and 1.
     style
-        ``"signac"`` or ``"archr"``, the look described above.
+        ``"signac"`` or ``"archr"``: how the coverage is summed, as described
+        above.
     out_file
         Save the figure here. A PDF or SVG keeps its text editable.
 
@@ -798,15 +782,15 @@ def browser_tracks(
             adata, chrom, start, end, labels, show, bin_size=bin_size, **counting
         )
 
-    view = dict(
+    fig = _draw(
         chrom=chrom, start=start, end=end, show=show, x=x, values=values,
-        ylim=_axis_top(values, ylim), colours=_palette(palette, every, show, style),
+        tiles=style == "archr", ylim=_axis_top(values, ylim),
+        colours=_palette(palette, every, show),
         peak_sets=_peak_rows(adata, peaks, chrom, start, end, show),
         gene_table=gene_table, exon_table=exon_table, unit=_UNITS[normalize],
-        heights=height_ratios if height_ratios is not None else _HEIGHTS[style],
+        heights=height_ratios if height_ratios is not None else _HEIGHTS,
         highlights=_highlights(highlight, chrom, start, end),
     )
-    fig = _draw_signac(**view) if style == "signac" else _draw_archr(**view)
 
     if out_file is not None:
         with matplotlib.rc_context({"pdf.fonttype": 42, "ps.fonttype": 42,
@@ -815,95 +799,8 @@ def browser_tracks(
     return fig
 
 
-def _draw_archr(chrom, start, end, show, x, values, ylim, colours, peak_sets,
-                gene_table, exon_table, unit, heights, highlights):
-    """ArchR's layout: bars per tile, peaks above genes, the region as a title."""
-    import matplotlib.ticker
-    from matplotlib.figure import Figure
-    from matplotlib.patches import Rectangle
-
-    y0, y1 = ylim
-    # Matplotlib's default margins leave the axes 0.775 of a 7 inch figure.
-    gene_rows, n_gene_rows = _gene_rows(
-        gene_table, chrom, start, end, 7 * 0.775, fontsize=6, italic=True
-    )
-    n = len(show)
-    panels = [heights[0] / n] * n
-    if peak_sets:
-        panels.append(heights[1] * max(1, len(peak_sets)) / 2)
-    if gene_rows:
-        panels.append(heights[2] * max(1, n_gene_rows) / 3)
-    fig = Figure(figsize=(7, max(3.0, 0.35 * sum(panels) + 0.8)))
-    grid = fig.add_gridspec(len(panels), 1, height_ratios=panels, hspace=0.08)
-    axes = [fig.add_subplot(grid[i, 0]) for i in range(len(panels))]
-    for ax in axes[1:]:
-        ax.sharex(axes[0])
-
-    for ax, g, row in zip(axes, show, values):
-        ax.fill_between(np.repeat(x, 2)[1:-1], np.repeat(row, 2), 0,
-                        color=colours[g], linewidth=0)
-        ax.set_ylim(y0, y1)
-        ax.set_yticks([])
-        ax.text(1.005, 0.5, g, transform=ax.transAxes, va="center", ha="left", fontsize=7)
-        ax.text(0.002, 0.95, f"[{_signif(y0)}-{_signif(y1)}]", transform=ax.transAxes,
-                va="top", ha="left", fontsize=5.5, color="0.35")
-        for side in ("top", "right"):
-            ax.spines[side].set_visible(False)
-    axes[0].set_title(f"{chrom}:{start}-{end}", fontsize=8, loc="left")
-    fig.text(0.07, 1 - 0.5 * sum(panels[:n]) / sum(panels) * 0.9, unit,
-             rotation=90, va="center", ha="right", fontsize=7)
-
-    k = n
-    if peak_sets:
-        ax = axes[k]
-        k += 1
-        for r, (name, s, e) in enumerate(peak_sets):
-            colour = colours.get(name, "0.25")
-            for a, b in zip(s, e):
-                ax.add_patch(Rectangle((max(a, start), r + 0.15), min(b, end) - max(a, start),
-                                       0.7, color=colour, linewidth=0))
-        ax.set_ylim(len(peak_sets), 0)
-        ax.set_yticks(np.arange(len(peak_sets)) + 0.5)
-        ax.set_yticklabels([p[0] for p in peak_sets], fontsize=6)
-        ax.tick_params(axis="y", length=0)
-        for side in ("top", "right", "left"):
-            ax.spines[side].set_visible(False)
-
-    if gene_rows:
-        ax = axes[k]
-        e_start, e_end, e_name = _exons_in_view(exon_table, chrom, start, end)
-        for name, left, right, strand, row in gene_rows:
-            colour = _MINUS if strand == "-" else _PLUS
-            y = row + 0.5
-            tail, head = (right, left) if strand == "-" else (left, right)
-            ax.annotate("", xy=(head, y), xytext=(tail, y),
-                        arrowprops=dict(arrowstyle="-|>", color=colour, lw=0.8,
-                                        mutation_scale=6, shrinkA=0, shrinkB=0))
-            for a, b in zip(e_start[e_name == name], e_end[e_name == name]):
-                ax.add_patch(Rectangle((a, y - 0.22), b - a, 0.44, color=colour, linewidth=0))
-            ax.text((left + right) / 2, y - 0.3, name, ha="center", va="bottom",
-                    fontsize=6, style="italic")
-        ax.set_ylim(n_gene_rows, -0.1)
-        ax.set_yticks([])
-        for side in ("top", "right", "left"):
-            ax.spines[side].set_visible(False)
-
-    for ax in axes:
-        for a, b in highlights:
-            ax.axvspan(a, b, color=_HIGHLIGHT, alpha=0.15, linewidth=0)
-    axes[0].set_xlim(start, end)
-    for ax in axes[:-1]:
-        ax.tick_params(axis="x", labelbottom=False, length=0)
-    axes[-1].tick_params(axis="x", labelsize=6)
-    axes[-1].xaxis.set_major_formatter(
-        matplotlib.ticker.FuncFormatter(lambda v, _: f"{v / 1e6:,.3f}")
-    )
-    axes[-1].set_xlabel(f"{chrom} (Mb)", fontsize=7)
-    return fig
-
-
-def _draw_signac(chrom, start, end, show, x, values, ylim, colours, peak_sets,
-                 gene_table, exon_table, unit, heights, highlights):
+def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
+          gene_table, exon_table, unit, heights, highlights):
     """Signac's figure: `CoverageTrack`, `AnnotationPlot` and `PeakPlot` stacked
     by `CombineTracks`, in the `theme_classic` of ggplot2 they are drawn with.
 
@@ -912,6 +809,10 @@ def _draw_signac(chrom, start, end, show, x, values, ylim, colours, peak_sets,
     arrowhead every 1/50 of the view; exons as thick bars. Sizes are ggplot2's
     at its base size of 11 pt, and positions are laid out in points as its
     panels are, so the figure keeps them at any height.
+
+    With `tiles`, `x` holds tile edges and each value is drawn flat across its
+    tile, as ArchR's bars; otherwise `x` holds the thinned points of a window
+    sliding along the region.
     """
     import matplotlib.ticker
     from matplotlib.collections import LineCollection
@@ -946,9 +847,9 @@ def _draw_signac(chrom, start, end, show, x, values, ylim, colours, peak_sets,
         # Signac keeps the gene panel at 3 whatever the rows, which crowds a
         # label onto the exons of its gene by the third row. Past two rows the
         # panel grows to keep about 40 pt between rows.
-        blocks.append(heights[2] * max(1.0, (n_gene_rows - 0.5) / 1.6))
+        blocks.append(heights[1] * max(1.0, (n_gene_rows - 0.5) / 1.6))
     if peak_sets:
-        blocks.append(heights[1] * len(peak_sets))
+        blocks.append(heights[2] * len(peak_sets))
     height_in = max(3.0, 0.35 * sum(blocks) + 0.8)
     height_pt = height_in * 72
     below_pt = tick_len + 2.2 + 1.2 * small_size + 2.75 + 1.2 * title_size + margin
@@ -990,15 +891,18 @@ def _draw_signac(chrom, start, end, show, x, values, ylim, colours, peak_sets,
 
     # Coverage. ggplot2 pads a continuous axis by 5% of its range at each end,
     # so the zero line sits inside the panel, and its breaks, unlabelled here,
-    # stay within the limits. The thinned points are stretch centres, so the
-    # first and last values are carried to the edges of the view.
+    # stay within the limits. Thinned points are stretch centres, so the first
+    # and last values are carried to the edges of the view.
     pad = 0.05 * (y1 - y0)
     breaks = matplotlib.ticker.MaxNLocator(nbins=5, steps=[1, 2, 2.5, 5, 10]).tick_values(y0, y1)
     breaks = breaks[(breaks >= y0 - 1e-9 * (y1 - y0)) & (breaks <= y1 + 1e-9 * (y1 - y0))]
-    xs = np.concatenate([[start], x, [end]])
     for ax, g, row in zip(axes, show, values):
-        ax.fill_between(xs, np.concatenate([[row[0]], row, [row[-1]]]), 0,
-                        color=colours[g], linewidth=0)
+        if tiles:
+            xs, ys = np.repeat(x, 2)[1:-1], np.repeat(row, 2)
+        else:
+            xs = np.concatenate([[start], x, [end]])
+            ys = np.concatenate([[row[0]], row, [row[-1]]])
+        ax.fill_between(xs, ys, 0, color=colours[g], linewidth=0)
         ax.axhline(0, color="black", linewidth=0.1 * _GG_LINE)  # geom_hline(size = 0.1)
         ax.set_ylim(y0 - pad, y1 + pad)
         ax.set_yticks(breaks)
@@ -1006,7 +910,7 @@ def _draw_signac(chrom, start, end, show, x, values, ylim, colours, peak_sets,
         strip(ax, g)
         # Signac shades the coverage only (`CoverageTrack`'s `geom_rect`).
         for a, b in highlights:
-            ax.axvspan(a, b, color=_SIGNAC_HIGHLIGHT, alpha=0.2, linewidth=0)
+            ax.axvspan(a, b, color=_SHADE, alpha=0.2, linewidth=0)
     side_title(f"{unit}\n(range {_signif(y0)} - {_signif(y1)})", spans[0][0], spans[0][1])
 
     k = len(show)
@@ -1028,7 +932,7 @@ def _draw_signac(chrom, start, end, show, x, values, ylim, colours, peak_sets,
         dy = arm * 1.1 * (hi - lo) / (h / 72)
         bodies, exons, heads, body_colours, exon_colours, head_colours = [], [], [], [], [], []
         for name, gl, gr, strand, row in gene_rows:
-            colour = _SIGNAC_MINUS if strand == "-" else _SIGNAC_PLUS
+            colour = _MINUS if strand == "-" else _PLUS
             y = row + 1
             bodies.append([(gl, y), (gr, y)])
             body_colours.append(colour)
@@ -1062,7 +966,7 @@ def _draw_signac(chrom, start, end, show, x, values, ylim, colours, peak_sets,
         ax.set_ylim(-0.5, n - 0.5)
         for r, (name, s, e) in enumerate(peak_sets):
             y = n - 1 - r
-            colour = colours.get(name, _SIGNAC_PEAK) if n > 1 else _SIGNAC_PEAK
+            colour = colours.get(name, _PEAK) if n > 1 else _PEAK
             ax.add_collection(LineCollection(
                 [[(a, y), (b, y)] for a, b in zip(np.maximum(s, start), np.minimum(e, end))],
                 colors=colour, linewidths=2 * _GG_LINE, capstyle="butt"))
