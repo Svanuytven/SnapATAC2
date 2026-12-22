@@ -871,3 +871,176 @@ pub fn read_coverage_region(
         })
         .collect()
 }
+
+/// The largest sum of a centred window over each stretch of a region.
+///
+/// `bases` holds a value per base as (position, value) pairs, sorted by
+/// position; a position may repeat, and its values add up. One insertion is 1
+/// at its position. The window at base `b` covers `b - left ..= b + right`, so
+/// a window of `n` bases centred as RcppRoll's `roll_sum`, which Signac smooths
+/// coverage with, has `left = (n - 1) / 2` and `right = n / 2`. The region
+/// `start..end` is cut into stretches of `step` bases from its start, the last
+/// cut at `end`, and each stretch gives the largest window sum over its bases.
+///
+/// The sum only changes where a base enters or leaves the window, so this
+/// walks those changes rather than every base: it costs the number of values,
+/// not the width of the region. A window that holds no value sums to exactly 0.
+pub fn window_maxima(
+    bases: &[(u64, f64)],
+    start: u64,
+    end: u64,
+    left: u64,
+    right: u64,
+    step: u64,
+) -> Vec<f64> {
+    assert!(step >= 1 && end > start, "an empty region or step");
+    debug_assert!(bases.windows(2).all(|w| w[0].0 <= w[1].0), "bases must be sorted");
+    // A base at `p` is in the window of every base from `p - right` to
+    // `p + left`. Both ends grow with `p`, so the bases inside the window are
+    // always a run of the sorted list: from `out` up to, not including, `inn`.
+    let enters = |k: usize| bases[k].0.saturating_sub(right);
+    let leaves = |k: usize| bases[k].0 + left + 1;
+    let n = bases.len();
+    let (mut inn, mut out) = (0usize, 0usize);
+    let mut sum = 0.0f64;
+    let advance = |at: u64, inn: &mut usize, out: &mut usize, sum: &mut f64| {
+        while *inn < n && enters(*inn) <= at {
+            *sum += bases[*inn].1;
+            *inn += 1;
+        }
+        while *out < *inn && leaves(*out) <= at {
+            *sum -= bases[*out].1;
+            *out += 1;
+        }
+        if *out == *inn {
+            *sum = 0.0;
+        }
+    };
+
+    let n_out = (end - start).div_ceil(step) as usize;
+    let mut maxima = vec![0.0; n_out];
+    for (k, slot) in maxima.iter_mut().enumerate() {
+        let lo = start + k as u64 * step;
+        let hi = (lo + step).min(end);
+        advance(lo, &mut inn, &mut out, &mut sum);
+        let mut best = sum;
+        // Then every base of the stretch where something enters or leaves.
+        loop {
+            let next_in = if inn < n { enters(inn) } else { u64::MAX };
+            let next_out = if out < inn { leaves(out) } else { u64::MAX };
+            let next = next_in.min(next_out);
+            if next >= hi {
+                break;
+            }
+            advance(next, &mut inn, &mut out, &mut sum);
+            best = best.max(sum);
+        }
+        *slot = best;
+    }
+    maxima
+}
+
+/// Centred window sums of stored tracks over one region, one vector per file,
+/// as [`window_maxima`] gives them.
+///
+/// The values within `left` bases before the region and `right` bases after it
+/// are read too, so the windows at its edges are whole. A chromosome the file
+/// does not carry gives zeros, as in [`read_coverage_region`].
+pub fn read_coverage_window(
+    files: &[String],
+    region: &GenomicRange,
+    left: u64,
+    right: u64,
+    step: u64,
+) -> Result<Vec<Vec<f64>>> {
+    ensure!(step >= 1, "step must be at least 1, got {}", step);
+    ensure!(
+        region.end() > region.start(),
+        "region {} is empty",
+        region.pretty_show()
+    );
+    // bigWig positions are 32-bit.
+    let lo = region.start().saturating_sub(left).min(u32::MAX as u64);
+    let hi = (region.end() + right).min(u32::MAX as u64);
+    files
+        .iter()
+        .map(|path| {
+            let mut reader = BigWigRead::open_file(path)
+                .map_err(|e| anyhow!("could not open {}: {}", path, e))?;
+            let mut bases = Vec::new();
+            if reader
+                .chroms()
+                .iter()
+                .any(|chrom| chrom.name == region.chrom())
+            {
+                let intervals = reader
+                    .get_interval(region.chrom(), lo as u32, hi as u32)
+                    .map_err(|e| {
+                        anyhow!("could not read {} from {}: {}", region.pretty_show(), path, e)
+                    })?;
+                for interval in intervals {
+                    let interval = interval.map_err(|e| {
+                        anyhow!("could not read {} from {}: {}", region.pretty_show(), path, e)
+                    })?;
+                    let start = (interval.start as u64).max(lo);
+                    let end = (interval.end as u64).min(hi);
+                    let value = interval.value as f64;
+                    bases.extend((start..end).map(|p| (p, value)));
+                }
+            }
+            bases.sort_unstable_by_key(|b| b.0);
+            Ok(window_maxima(
+                &bases,
+                region.start(),
+                region.end(),
+                left,
+                right,
+                step,
+            ))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::window_maxima;
+
+    /// Every base's window sum, then the maximum of each stretch, the slow way.
+    fn naive(bases: &[(u64, f64)], start: u64, end: u64, left: u64, right: u64, step: u64) -> Vec<f64> {
+        let sums: Vec<f64> = (start..end)
+            .map(|b| {
+                bases
+                    .iter()
+                    .filter(|(p, _)| *p + left >= b && *p <= b + right)
+                    .map(|(_, v)| v)
+                    .sum()
+            })
+            .collect();
+        sums.chunks(step as usize)
+            .map(|c| c.iter().cloned().fold(f64::MIN, f64::max))
+            .collect()
+    }
+
+    #[test]
+    fn test_window_maxima_equals_the_slow_way() {
+        // A small deterministic generator, so the test needs no crate.
+        let mut state = 7u64;
+        let mut next = |m: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        for _ in 0..200 {
+            let mut bases: Vec<(u64, f64)> =
+                (0..next(30)).map(|_| (next(400), (1 + next(3)) as f64)).collect();
+            bases.sort_unstable_by_key(|b| b.0);
+            let start = next(200);
+            let end = start + 1 + next(250);
+            let (left, right, step) = (next(60), next(60), 1 + next(40));
+            assert_eq!(
+                window_maxima(&bases, start, end, left, right, step),
+                naive(&bases, start, end, left, right, step),
+                "{bases:?} {start} {end} {left} {right} {step}"
+            );
+        }
+    }
+}
