@@ -909,3 +909,99 @@ def test_pseudobulk_still_overlaps_when_the_cells_run_out():
     table, membership = adata.uns["pseudobulk"], adata.obsm["pseudobulk"]
     assert sorted(table["n_cells"]) == [40, 40]
     assert membership.sum() == 80 and membership.shape[0] == 60
+
+def _replicate_peak_data(tmp_path, n_cells=45, per_locus=12):
+    """Three replicates in one group, with one locus missing from the third.
+
+    Loci 1 and 2 are piled in every cell, so all three replicates call them.
+    Locus 3 is only in the cells of R0 and R1, so it is reproducible in two
+    replicates and not in three.
+    """
+    rng = np.random.default_rng(0)
+    shared = [1_000_000, 2_000_000]
+    partial = 3_000_000
+    lines = []
+    for cell in range(n_cells):
+        barcode = f"C{cell:04d}"
+        replicate = cell % 3
+        centres = shared if replicate == 2 else shared + [partial]
+        for centre in centres:
+            for start in rng.normal(centre, 80, per_locus).astype(int):
+                lines.append(f"chr1\t{start}\t{start + 120}\t{barcode}\t1\n")
+    fragment_file = tmp_path / "reps.tsv"
+    fragment_file.write_text("".join(lines))
+    data = snap.pp.import_fragments(
+        str(fragment_file),
+        chrom_sizes={"chr1": 10_000_000},
+        min_num_fragments=0,
+        sorted_by_barcode=False,
+    )
+    data.obs["group"] = ["G"] * data.n_obs
+    data.obs["replicate"] = [f"R{int(b[1:]) % 3}" for b in data.obs_names]
+    return data, partial
+
+def _covers(peaks, position):
+    return any(
+        row["start"] <= position < row["end"] for row in peaks.iter_rows(named=True)
+    )
+
+@pytest.mark.parametrize("reproducibility,expected", [
+    (2, True),          # ArchR's default: two of the three replicates is enough
+    (0.5, True),        # a fraction: ceil(0.5 * 3) = 2
+    ("majority", True), # 3 // 2 + 1 = 2
+    (3, False),
+    ("all", False),     # what this function did before, for every replicate count
+])
+def test_macs3_keeps_a_peak_in_enough_replicates(tmp_path, reproducibility, expected):
+    """Requiring every replicate drops a peak two of three agree on."""
+    data, partial = _replicate_peak_data(tmp_path)
+    peaks = snap.tl.macs3(
+        data, groupby="group", replicate="replicate",
+        reproducibility=reproducibility, inplace=False, n_jobs=1,
+        tempdir=str(tmp_path),
+    )["G"]
+    assert _covers(peaks, 1_000_000), "a locus every replicate carries must survive"
+    assert _covers(peaks, partial) is expected
+
+def test_macs3_reports_how_many_replicates_called_each_peak(tmp_path):
+    data, partial = _replicate_peak_data(tmp_path)
+    peaks = snap.tl.macs3(
+        data, groupby="group", replicate="replicate", reproducibility=1,
+        inplace=False, n_jobs=1, tempdir=str(tmp_path),
+    )["G"]
+    assert "n_replicates" in peaks.columns
+    counts = {
+        row["start"]: row["n_replicates"] for row in peaks.iter_rows(named=True)
+    }
+    shared = [n for s, n in counts.items() if s <= 1_000_000 + 1000 and s >= 1_000_000 - 1000]
+    partial_counts = [
+        n for s, n in counts.items() if abs(s - partial) < 1000
+    ]
+    assert shared and all(n == 3 for n in shared), counts
+    assert partial_counts and all(n == 2 for n in partial_counts), counts
+
+@pytest.mark.parametrize("value,n,expected", [
+    (2, 3, 2), (1, 3, 1), (3, 3, 3),
+    (0.5, 3, 2), (1.0, 4, 4), (0.34, 3, 2),
+    ("all", 4, 4), ("majority", 4, 3), ("majority", 5, 3),
+    (2, 0, 0),      # no replicates at all: nothing to require
+    (5, 3, 3),      # more than there are: clamp, as ArchR's expression would
+    (2, 1, 1),      # ArchR skips the filter with one replicate
+])
+def test_resolve_reproducibility(value, n, expected):
+    from snapatac2.tools._call_peaks import _resolve_reproducibility
+    assert _resolve_reproducibility(value, n) == expected
+
+@pytest.mark.parametrize("value,error,message", [
+    ("most", ValueError, "count, a fraction"),
+    (0, ValueError, "at least 1 replicate"),
+    (-1, ValueError, "at least 1 replicate"),
+    (0.0, ValueError, "in \\(0, 1\\]"),
+    (1.5, ValueError, "in \\(0, 1\\]"),
+    (True, ValueError, "must be a number"),
+    (None, TypeError, "int, a float or a str"),
+])
+def test_resolve_reproducibility_rejects_bad_input(value, error, message):
+    from snapatac2.tools._call_peaks import _resolve_reproducibility
+    with pytest.raises(error, match=message):
+        _resolve_reproducibility(value, 3)
