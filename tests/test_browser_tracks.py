@@ -637,8 +637,8 @@ def _hex(colour):
 
 
 @pytest.mark.parametrize("backed", [False, True])
-def test_signac_look_draws_what_window_values_computed(tmp_path, backed):
-    """The default look: Signac's panels, values and colours, genes above peaks."""
+def test_signac_style_draws_what_window_values_computed(tmp_path, backed):
+    """The default: a sliding window in Signac's panels and colours, genes above peaks."""
     pytest.importorskip("matplotlib")
     adata, _ = _data(tmp_path, file=tmp_path / "d.h5ad" if backed else None)
     out = tmp_path / "tracks.pdf"
@@ -703,7 +703,7 @@ def test_signac_look_draws_what_window_values_computed(tmp_path, backed):
         adata.close()
 
 
-def test_signac_look_keeps_a_groups_colour_when_others_are_left_out(tmp_path):
+def test_palette_keeps_a_groups_colour_when_others_are_left_out(tmp_path):
     """ggplot2's palette is taken over every group, as Signac's `CoverageTrack`."""
     pytest.importorskip("matplotlib")
     adata, _ = _data(tmp_path)
@@ -713,7 +713,7 @@ def test_signac_look_keeps_a_groups_colour_when_others_are_left_out(tmp_path):
     assert colours == ["#619CFF", "#00BA38"]  # C and B of hue_pal()(3)
 
 
-def test_signac_look_thins_a_wide_region_without_losing_its_peak(tmp_path):
+def test_signac_style_thins_a_wide_region_without_losing_its_peak(tmp_path):
     """A region wider than 4,000 bp is drawn from each stretch's maximum."""
     pytest.importorskip("matplotlib")
     adata, _ = _data(tmp_path)
@@ -731,7 +731,8 @@ def test_signac_look_thins_a_wide_region_without_losing_its_peak(tmp_path):
 
 
 @pytest.mark.parametrize("backed", [False, True])
-def test_archr_look_draws_what_track_values_computed(tmp_path, backed):
+def test_archr_style_draws_its_tiles_in_signacs_layout(tmp_path, backed):
+    """ArchR's tiles, each value flat across its tile, in the same panels."""
     pytest.importorskip("matplotlib")
     adata, _ = _data(tmp_path, file=tmp_path / "d.h5ad" if backed else None)
     out = tmp_path / "tracks.pdf"
@@ -741,66 +742,83 @@ def test_archr_look_draws_what_track_values_computed(tmp_path, backed):
     )
     assert out.read_bytes()[:4] == b"%PDF"
     axes = fig.axes
-    assert len(axes) == 3 + 1 + 1  # A, B, C, the peak row, the genes
-    assert axes[0].get_title(loc="left") == "chr1:1000-4000"
+    assert len(axes) == 3 + 1 + 1  # A, B, C, then the genes, then the peaks
+    assert [[t.get_text() for t in ax.texts] for ax in axes[:3]] == [["A"], ["B"], ["C"]]
 
     labels = _group_labels(adata, "grp")
-    values, _ = _track_values(adata, "chr1", 1000, 4000, labels, ["A", "B", "C"])
+    values, edges = _track_values(adata, "chr1", 1000, 4000, labels, ["A", "B", "C"])
     y0, y1 = _axis_top(values, 0.999)
-    for ax, row in zip(axes[:3], values):
-        assert ax.get_ylim() == pytest.approx((y0, y1))
-        drawn = ax.collections[0].get_paths()[0].vertices[:, 1]
-        assert np.all(np.isin(np.round(row, 6), np.round(drawn, 6)))
-        assert drawn.max() == pytest.approx(row.max())
-    # One peak row with two peaks in view, plus the two highlights every panel
-    # carries; both genes of chr1 drawn by name (the arrows are empty texts).
-    assert len(axes[3].patches) == 2 + 2
-    names = {t.get_text() for t in axes[4].texts} - {""}
-    assert names == {"FWD", "REV"}
+    assert f"Insertions per million\n(range 0 - {_signif(y1)})" in [t.get_text() for t in fig.texts]
+    for ax, row, colour in zip(axes[:3], values, _hue_pal(3)):
+        assert ax.get_ylim() == pytest.approx((y0 - 0.05 * y1, 1.05 * y1))
+        area = ax.collections[0]
+        assert _hex(area.get_facecolor()[0]) == colour
+        drawn = {(round(a, 3), round(b, 6)) for a, b in area.get_paths()[0].vertices}
+        for left, right, value in zip(edges[:-1], edges[1:], row):
+            assert (left, round(value, 6)) in drawn and (right, round(value, 6)) in drawn
     if backed:
         adata.close()
 
 
-@pytest.mark.parametrize("style", ["signac", "archr"])
-def test_browser_tracks_finds_a_genes_window(tmp_path, style):
+def test_both_styles_draw_the_same_genes_peaks_and_axes(tmp_path):
+    """Only the coverage differs between the styles: every panel sits in the
+    same place, and genes, peaks, titles and the x axis are drawn alike."""
+    pytest.importorskip("matplotlib")
+    adata, _ = _data(tmp_path)
+    figs = [snap.pl.browser_tracks(adata, "chr1:1000-4000", groupby="grp", peaks=_PEAKS,
+                                   genes=_annotation_tables(), highlight=_HIGHLIGHT,
+                                   style=style) for style in ("signac", "archr")]
+    signac, archr = figs
+    assert signac.get_size_inches() == pytest.approx(archr.get_size_inches())
+    assert len(signac.axes) == len(archr.axes) == 5
+    for a, b in zip(signac.axes, archr.axes):
+        assert a.get_position().bounds == pytest.approx(b.get_position().bounds)
+        assert a.get_xlim() == b.get_xlim()
+        assert [t.get_text() for t in a.texts] == [t.get_text() for t in b.texts]
+        assert len(a.patches) == len(b.patches)
+    for a, b in zip(signac.axes[3:], archr.axes[3:]):  # genes and peaks
+        for ca, cb in zip(a.collections, b.collections, strict=True):
+            assert len(ca.get_segments()) == len(cb.get_segments())
+            for sa, sb in zip(ca.get_segments(), cb.get_segments()):
+                np.testing.assert_allclose(sa, sb)
+            np.testing.assert_array_equal(ca.get_colors(), cb.get_colors())
+    # The titles differ only in the range, which each style's sums set.
+    first_lines = [[t.get_text().split("\n")[0] for t in f.texts] for f in figs]
+    assert first_lines[0] == first_lines[1] == ["Insertions per million", "Genes", "Peaks"]
+    assert signac.axes[-1].get_xlabel() == archr.axes[-1].get_xlabel() == "chr1 position (bp)"
+    assert list(signac.axes[-1].get_xticks()) == list(archr.axes[-1].get_xticks())
+
+
+def test_browser_tracks_finds_a_genes_window(tmp_path):
     pytest.importorskip("matplotlib")
     adata, _ = _data(tmp_path)
     fig = snap.pl.browser_tracks(adata, gene="rev", upstream=1000, downstream=500,
                                  groupby="grp", groups=["B", "A"], peaks=None,
-                                 genes=_annotation_tables(), style=style)
+                                 genes=_annotation_tables())
     # REV is on the minus strand, 0-based [2600, 3900), so its TSS is 3899.
     assert fig.axes[0].get_xlim() == (2899, 4400)
     assert len(fig.axes) == 2 + 1  # B, A and the genes; no peak row
-    if style == "archr":
-        assert fig.axes[0].get_title(loc="left") == "chr1:2899-4400"
-        assert [t.get_text() for t in fig.axes[0].texts if t.get_text() in ("A", "B")] == ["B"]
-    else:
-        assert [ax.texts[0].get_text() for ax in fig.axes[:2]] == ["B", "A"]
+    assert [ax.texts[0].get_text() for ax in fig.axes[:2]] == ["B", "A"]
 
 
-@pytest.mark.parametrize("style", ["signac", "archr"])
-def test_browser_tracks_draws_stored_peaks_per_group(tmp_path, style):
+def test_browser_tracks_draws_stored_peaks_per_group(tmp_path):
     pytest.importorskip("matplotlib")
     adata, _ = _data(tmp_path)
     adata.uns["reproducible_peaks"] = {
         "A": pl.DataFrame({"chrom": ["chr1"], "start": [1500], "end": [1700]}).to_pandas(),
         "B": pl.DataFrame({"chrom": ["chr1"], "start": [2500], "end": [2700]}).to_pandas(),
     }
-    fig = snap.pl.browser_tracks(adata, "chr1:1000-4000", groupby="grp", style=style)
+    fig = snap.pl.browser_tracks(adata, "chr1:1000-4000", groupby="grp")
     peak_axis = fig.axes[3]
-    if style == "archr":
-        assert [t.get_text() for t in peak_axis.get_yticklabels()] == ["A", "B"]
-        assert len(peak_axis.patches) == 2
-    else:
-        # A row per group, the first on top, named in the strip column and
-        # drawn in the group's colour.
-        assert [t.get_text() for t in peak_axis.texts] == ["A", "B"]
-        assert [t.xy[1] for t in peak_axis.texts] == [1, 0]
-        rows = peak_axis.collections
-        assert [[tuple(s[:, 0]) for s in r.get_segments()] for r in rows] == [
-            [(1500, 1700)], [(2500, 2700)],
-        ]
-        assert [_hex(r.get_colors()[0]) for r in rows] == _hue_pal(3)[:2]
+    # A row per group, the first on top, named in the strip column and drawn
+    # in the group's colour.
+    assert [t.get_text() for t in peak_axis.texts] == ["A", "B"]
+    assert [t.xy[1] for t in peak_axis.texts] == [1, 0]
+    rows = peak_axis.collections
+    assert [[tuple(s[:, 0]) for s in r.get_segments()] for r in rows] == [
+        [(1500, 1700)], [(2500, 2700)],
+    ]
+    assert [_hex(r.get_colors()[0]) for r in rows] == _hue_pal(3)[:2]
 
 
 @pytest.mark.parametrize("style", ["signac", "archr"])
