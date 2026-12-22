@@ -23,6 +23,7 @@ struct Annotation {
     exon_chroms: Vec<String>,
     exon_starts: Vec<u64>,
     exon_ends: Vec<u64>,
+    exon_names: Vec<Option<String>>,
     tss_chroms: Vec<String>,
     tss_positions: Vec<u64>,
     tss_names: Vec<String>,
@@ -48,13 +49,6 @@ impl Annotation {
         let right = <Position as TryInto<usize>>::try_into(record.feature_end()?)? as u64;
         let chrom = record.reference_sequence_name().to_string();
 
-        if ty == "exon" {
-            self.exon_chroms.push(chrom);
-            self.exon_starts.push(left);
-            self.exon_ends.push(right);
-            return Ok(());
-        }
-
         let attributes = record.attributes();
         let attr = |key: &str| -> Option<String> {
             attributes
@@ -62,6 +56,17 @@ impl Annotation {
                 .and_then(|v| v.ok())
                 .and_then(|v| v.as_string().map(|x| x.to_string()))
         };
+
+        if ty == "exon" {
+            self.exon_chroms.push(chrom);
+            self.exon_starts.push(left);
+            self.exon_ends.push(right);
+            // The gene's name, so a browser track can draw each gene's exons on
+            // that gene's row, as ArchR does by matching exons on their symbol.
+            self.exon_names
+                .push(attr(gene_name_key).or_else(|| attr(gene_id_key)));
+            return Ok(());
+        }
         let id = attr(gene_id_key)
             .or_else(|| attr(gene_name_key))
             .with_context(|| format!("a transcript carries neither {gene_id_key} nor {gene_name_key}"))?;
@@ -121,6 +126,7 @@ impl Annotation {
             Column::new("chrom".into(), self.exon_chroms),
             Column::new("start".into(), self.exon_starts),
             Column::new("end".into(), self.exon_ends),
+            Column::new("gene_name".into(), self.exon_names),
         ])?;
         let tss = DataFrame::new_infer_height(vec![
             Column::new("chrom".into(), self.tss_chroms),

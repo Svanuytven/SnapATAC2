@@ -189,7 +189,16 @@ fn get_coverage_helper<A: SnapData>(
     );
     ensure!(bin_size >= 1, "bin_size must be at least 1");
 
-    let region = GenomicRange::from_str(region).unwrap();
+    // A malformed or inverted region used to abort the interpreter here: the
+    // first through `unwrap`, the second through `region.len()` underflowing
+    // into an allocation of 2^64 bins.
+    let region = GenomicRange::from_str(region)
+        .map_err(|_| anyhow!("could not read '{}' as chrom:start-end", region))?;
+    ensure!(
+        region.end() > region.start(),
+        "region {} is empty: its end must be after its start",
+        region.pretty_show()
+    );
     let n_bins = region.len().div_ceil(bin_size) as usize;
     let mut total_insertions = HashMap::new();
     let mut counts = HashMap::new();
@@ -254,4 +263,13 @@ pub fn read_coverage_region(
     let region = GenomicRange::from_str(region)
         .map_err(|_| anyhow!("could not read '{}' as chrom:start-end", region))?;
     snapatac2_core::export::read_coverage_region(&files, &region, bin_size)
+}
+
+/// The total signal of each stored track, read from its header.
+///
+/// For the 1 bp insertion tracks that `ex.pseudobulk_coverage` writes this is
+/// the group's total number of insertions.
+#[pyfunction]
+pub fn read_coverage_totals(files: Vec<String>) -> Result<Vec<f64>> {
+    snapatac2_core::export::read_coverage_totals(&files)
 }
