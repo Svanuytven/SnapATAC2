@@ -327,69 +327,15 @@ def reproducible_peaks(
     for group in dict.fromkeys(groups[j] for j in keep):
         members = [replicates[j] for j in keep if groups[j] == group]
         cells_used = int(sum(n_cells[j] for j in keep if groups[j] == group))
-
-        # Within each replicate: keep the best of any overlapping set, then rank
-        # what is left as quantiles of that replicate's own scores.
-        per_replicate = {}
-        frames = []
-        for name in members:
-            peaks = called.get(name)
-            if peaks is None or peaks.height == 0:
-                logging.warning("Replicate %s called no peaks.", name)
-                continue
-            idx = _snapatac2.nonoverlapping_peak_indices(peaks, half_width, "p_value")
-            peaks = peaks[idx].with_columns(
-                pl.Series("replicate", [name] * len(idx)),
-                pl.Series(
-                    "replicate_score_quantile",
-                    _quantiles(np.asarray(peaks["p_value"])[idx]),
-                ),
-            )
-            summits = np.asarray(peaks["start"], dtype=np.int64) + np.asarray(
-                peaks["peak"], dtype=np.int64
-            )
-            # Kept as u64, the dtype `tl.macs3` writes, so `tl.merge_peaks`
-            # and anything else that reads a peak table still accepts this one.
-            peaks = peaks.with_columns(
-                pl.Series("start", np.maximum(summits - half_width, 0)).cast(pl.UInt64),
-                pl.Series("end", summits + half_width + 1).cast(pl.UInt64),
-                pl.Series(
-                    "peak", np.full(peaks.height, half_width, dtype=np.int64)
-                ).cast(pl.UInt64),
-            )
-            per_replicate[name] = (
-                np.asarray(peaks["chrom"], dtype=object),
-                np.asarray(peaks["start"], dtype=np.int64),
-            )
-            frames.append(peaks)
-        if not frames:
-            logging.warning("Group %s has no peaks in any replicate.", group)
+        peaks = resolve_replicate_peaks(
+            {name: called[name] for name in members if name in called},
+            half_width=half_width,
+            reproducibility=reproducibility,
+            chrom_sizes=chrom_sizes,
+            group=group,
+        )
+        if peaks is None:
             continue
-
-        # Across the group's replicates, ranked by that quantile rather than by
-        # raw significance.
-        pooled = pl.concat(frames, how="vertical")
-        idx = _snapatac2.nonoverlapping_peak_indices(
-            pooled, half_width, "replicate_score_quantile"
-        )
-        peaks = pooled[idx]
-
-        counts = _count_replicates(peaks, per_replicate, width)
-        wanted = _resolve_reproducibility(reproducibility, len(per_replicate))
-        peaks = peaks.with_columns(pl.Series("n_replicates", counts)).filter(
-            pl.col("n_replicates") >= wanted
-        )
-
-        # Inside the chromosome, as ArchR's `type = "within"` requires.
-        sizes = np.array(
-            [chrom_sizes.get(c, 0) for c in peaks["chrom"]], dtype=np.int64
-        )
-        peaks = peaks.filter(
-            pl.Series(
-                (np.asarray(peaks["start"], dtype=np.int64) >= 0)
-                & (np.asarray(peaks["end"], dtype=np.int64) <= sizes)
-            )
-        )
 
         if genome is not None and peaks.height:
             peaks = peaks.filter(pl.Series(_n_fraction(peaks, genome) < 0.001))
@@ -417,6 +363,91 @@ def reproducible_peaks(
     adata.uns[key_added] = (
         out if adata.isbacked else {k: v.to_pandas() for k, v in out.items()}
     )
+
+
+def resolve_replicate_peaks(
+    called: dict,
+    *,
+    half_width: int = 250,
+    reproducibility: int | float | str = 2,
+    chrom_sizes: dict[str, int] | None = None,
+    group: str = "",
+):
+    """Turn one group's per-replicate peak calls into its reproducible peaks.
+
+    This is ArchR's `.identifyReproduciblePeaks` (`R/ReproduciblePeakSet.R`,
+    line 655) with nothing of MACS in it, so it can be run against ArchR's own
+    exported summits to check the method on its own. `called` maps a replicate
+    name to its peak table; the tables need `chrom`, `start`, `peak` and
+    `p_value`, which is what `tl.macs3` writes.
+
+    Returns the group's peaks with `replicate`, `replicate_score_quantile` and
+    `n_replicates`, or None when no replicate called anything.
+    """
+    import polars as pl
+
+    from snapatac2.tools._call_peaks import _resolve_reproducibility
+
+    width = 2 * half_width + 1
+    per_replicate = {}
+    frames = []
+    for name, peaks in called.items():
+        if peaks is None or peaks.height == 0:
+            logging.warning("Replicate %s called no peaks.", name)
+            continue
+        idx = _snapatac2.nonoverlapping_peak_indices(peaks, half_width, "p_value")
+        peaks = peaks[idx].with_columns(
+            pl.Series("replicate", [name] * len(idx)),
+            pl.Series(
+                "replicate_score_quantile",
+                _quantiles(np.asarray(peaks["p_value"])[idx]),
+            ),
+        )
+        summits = np.asarray(peaks["start"], dtype=np.int64) + np.asarray(
+            peaks["peak"], dtype=np.int64
+        )
+        # Kept as u64, the dtype `tl.macs3` writes, so `tl.merge_peaks` and
+        # anything else that reads a peak table still accepts this one.
+        peaks = peaks.with_columns(
+            pl.Series("start", np.maximum(summits - half_width, 0)).cast(pl.UInt64),
+            pl.Series("end", summits + half_width + 1).cast(pl.UInt64),
+            pl.Series(
+                "peak", np.full(peaks.height, half_width, dtype=np.int64)
+            ).cast(pl.UInt64),
+        )
+        per_replicate[name] = (
+            np.asarray(peaks["chrom"], dtype=object),
+            np.asarray(peaks["start"], dtype=np.int64),
+        )
+        frames.append(peaks)
+    if not frames:
+        logging.warning("Group %s has no peaks in any replicate.", group)
+        return None
+
+    # Across the group's replicates, ranked by that quantile rather than by raw
+    # significance, so a deeper replicate does not win every contest.
+    pooled = pl.concat(frames, how="vertical")
+    idx = _snapatac2.nonoverlapping_peak_indices(
+        pooled, half_width, "replicate_score_quantile"
+    )
+    peaks = pooled[idx]
+
+    counts = _count_replicates(peaks, per_replicate, width)
+    wanted = _resolve_reproducibility(reproducibility, len(per_replicate))
+    peaks = peaks.with_columns(pl.Series("n_replicates", counts)).filter(
+        pl.col("n_replicates") >= wanted
+    )
+
+    if chrom_sizes is not None:
+        # Inside the chromosome, as ArchR's `type = "within"` requires.
+        sizes = np.array([chrom_sizes.get(c, 0) for c in peaks["chrom"]], dtype=np.int64)
+        peaks = peaks.filter(
+            pl.Series(
+                (np.asarray(peaks["start"], dtype=np.int64) >= 0)
+                & (np.asarray(peaks["end"], dtype=np.int64) <= sizes)
+            )
+        )
+    return peaks
 
 
 def _n_fraction(peaks, genome: Genome) -> np.ndarray:

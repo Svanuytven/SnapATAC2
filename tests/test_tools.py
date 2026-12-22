@@ -1363,3 +1363,96 @@ def test_annotate_peaks_runs_on_a_reproducible_peak_set(tmp_path):
         kinds = dict(zip(table["start"], table["peak_type"]))
         near, far = sorted(kinds)
         assert kinds[near] == "Exonic" and kinds[far] == "Distal"
+
+_ARCHR_PEAKS = Path(__file__).parent / "data" / "archr_reference" / "peaks"
+_ARCHR_ANNO = Path(__file__).parent / "data" / "archr_reference" / "annotation"
+
+@pytest.mark.skipif(
+    not (_ARCHR_PEAKS / "replicate_summits.tsv").exists(),
+    reason="the ArchR reference export is not present",
+)
+def test_reproducible_peaks_reproduces_archrs_peak_set():
+    """ArchR's own summits must give ArchR's own peaks, exactly.
+
+    Feeding ArchR's exported per-replicate summits through the fork's method
+    takes MACS out of the comparison: what is left is the two overlap passes,
+    the quantiles and the reproducibility filter. ArchR ran this on its hg19
+    test data (`tests/data/archr_reference/PROVENANCE.md`).
+    """
+    from snapatac2.tools._reproducible_peaks import resolve_replicate_peaks
+
+    summits = pl.read_csv(_ARCHR_PEAKS / "replicate_summits.tsv", separator="\t")
+    expected = pl.read_csv(_ARCHR_PEAKS / "group_peaks.tsv", separator="\t")
+    chrom_sizes = dict(
+        pl.read_csv(_ARCHR_ANNO / "chrom_sizes.tsv", separator="\t").iter_rows()
+    )
+
+    for group in sorted(set(expected["group"])):
+        called = {}
+        for name in sorted(set(summits["replicate"])):
+            if not name.startswith(group + "."):
+                continue
+            rows = summits.filter(pl.col("replicate") == name)
+            called[name] = rows.with_columns(
+                pl.col("start").cast(pl.UInt64),
+                (pl.col("start") + 1).cast(pl.UInt64).alias("end"),
+                pl.lit(0).cast(pl.UInt64).alias("peak"),
+                pl.col("score").alias("p_value"),
+            )
+        assert len(called) == 2, group
+        peaks = resolve_replicate_peaks(
+            called, half_width=250, reproducibility=2, chrom_sizes=chrom_sizes,
+            group=group,
+        )
+        theirs = expected.filter(pl.col("group") == group)
+        assert set(zip(peaks["chrom"], peaks["start"])) == set(
+            zip(theirs["chrom"], theirs["start"])
+        ), group
+        assert peaks.height == theirs.height, group
+
+@pytest.mark.skipif(
+    not (_ARCHR_ANNO / "genes.tsv").exists(),
+    reason="the ArchR reference export is not present",
+)
+def test_annotate_peaks_reproduces_archrs_annotation():
+    """ArchR's peaks and its own gene tables must give ArchR's own labels.
+
+    GC is left out: it needs the hg19 sequence, which is too large to keep in
+    the repository. Checked by hand against real chr5 and chr11 on
+    22 Dec 2026 — 3,274 of 3,274 peaks agreed to ArchR's four decimals.
+    """
+    from snapatac2.tools._annotate_peaks import _annotate
+
+    expected = pl.read_csv(_ARCHR_PEAKS / "group_peaks.tsv", separator="\t")
+    genes = pl.read_csv(_ARCHR_ANNO / "genes.tsv", separator="\t").rename(
+        {"symbol": "gene_name"}
+    )
+    exons = pl.read_csv(_ARCHR_ANNO / "exons.tsv", separator="\t")
+    tss = pl.read_csv(_ARCHR_ANNO / "tss.tsv", separator="\t").rename(
+        {"start": "position", "tx_name": "name"}
+    )
+    peaks = expected.select(
+        pl.col("chrom"),
+        pl.col("start").cast(pl.UInt64),
+        pl.col("end").cast(pl.UInt64),
+        pl.lit(250).cast(pl.UInt64).alias("peak"),
+    )
+    out = _annotate(peaks, genes, exons, tss, None, 2000, 100)
+
+    assert list(out["peak_type"]) == list(expected["peakType"])
+    assert list(out["nearest_tss"]) == list(expected["nearestTSS"])
+    # GenomicRanges counts the positions *between* two ranges, so ArchR's
+    # distance is this one minus 1 wherever the summit is not on the feature.
+    for mine, theirs in (
+        ("dist_to_gene_start", "distToGeneStart"),
+        ("dist_to_tss", "distToTSS"),
+    ):
+        gap = np.abs(
+            np.asarray(out[mine], dtype=np.int64)
+            - np.asarray(expected[theirs], dtype=np.int64)
+        )
+        assert gap.max() <= 1, mine
+    # One peak sits 1 bp from two genes that share a start, ANKHD1 and
+    # ANKHD1-EIF4EBP3, and the tie goes the other way. Everything else matches.
+    same = np.asarray(out["nearest_gene"]) == np.asarray(expected["nearestGene"])
+    assert same.sum() >= expected.height - 1

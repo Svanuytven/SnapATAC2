@@ -255,6 +255,8 @@ def _gc_fraction(peaks, fasta) -> np.ndarray:
     `rowSums(nucFreq[, c("G", "C")]) / rowSums(nucFreq)` does.
     """
     out = np.full(peaks.height, np.nan, dtype=np.float64)
+    if fasta is None:
+        return out
     for i, (chrom, start, end) in enumerate(
         zip(peaks["chrom"], peaks["start"], peaks["end"])
     ):
