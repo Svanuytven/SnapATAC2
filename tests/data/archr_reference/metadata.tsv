@@ -1,0 +1,61 @@
+field	value	note
+genome	hg19test2	
+seed	1	
+min_tss	4	
+min_frags	100	ArchR default 1000; 100 as in ArchR's own tests
+group_by	CellType	
+cov_min_cells	20	ArchR default 40; lowered because groups have 33-49 cells. B and T are then split into two disjoint replicates; M gets two overlapping resampled replicates
+cov_max_cells	500	
+cov_max_fragments	2.5e+07	
+cov_min_replicates	2	
+cov_max_replicates	5	
+cov_sample_ratio	0.8	
+peak_min_cells	20	ArchR default 25; 20 as in ArchR's own tests
+peak_reproducibility	2	
+peak_cutoff	0.1	
+peak_method	q	
+peak_shift	-75	
+peak_extsize	150	
+peak_extend_summits	250	
+peak_genome_size	2.7e+09	ArchR's preset for hg19
+peaks_per_cell	500	
+peak_max_peaks	150000	
+peak_exclude_chr	chrM; chrY	
+peak_macs_params	--nomodel --nolambda	
+promoter_region	2000; 100	
+peak_matrix_ceiling	4	
+marker_tests	wilcoxon; ttest; binomial	
+marker_bias	TSSEnrichment; log10(nFrags)	
+marker_max_cells	500	
+marker_k	100	
+marker_buffer_ratio	0.8	
+marker_scale_to	10000	
+motif_set	cisbp	
+motif_version	2	chromVARmotifs human_pwms_v2 (870 motifs)
+motif_cutoff	5e-05	
+motif_width	7	
+enrich_cutoffs	default=FDR <= 0.1 & Log2FC >= 0.5; relaxed=Pval <= 0.05 & Log2FC >= 0.5	
+enrich_backgrounds	all; bgdPeaks	
+bgd_iterations	50	
+bgd_w	0.1	
+bgd_bin_size	50	
+track_genes	CD3E; MS4A1; CD14; CD74	
+track_n_regions	2	
+track_flank	50000	
+track_tile_size	100	
+track_norm	ReadsInTSS	
+track_min_cells	25	
+track_max_cells	500	
+archr_version	1.0.3	
+archr_commit	6feec354ad6c8052ddbc4626a2ca2d858ed465bf	
+r_version	R version 4.5.3 (2026-03-11)	
+macs	/home/user/SnapATAC2/.venv/bin/macs3	
+macs_version	macs3 3.0.5	
+fragments	PBSmall.tsv.gz	
+fragments_md5	e8cc59dcb92c079dbfd9774447eb2065	
+bsgenome	BSgenome.Hsapiens.UCSC.hg19 1.4.3.9000	
+motif_scan_background_ACGT	0.206874,0.292904,0.294844,0.205378	
+run_date	2026-12-22 10:22	
+runtime_minutes	2.7	
+matched_cells_identical_across_tests	TRUE	
+track_values_reproduce_archr	TRUE	
