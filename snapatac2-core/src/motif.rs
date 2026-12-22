@@ -122,12 +122,17 @@ impl DNAMotif {
             .probability
             .iter()
             .scan(0.0, |state, prob| {
-                let (i, p) = prob
+                // The most a position can contribute is the largest log-odds, not
+                // the log-odds of the most probable base: with an uneven background
+                // a less probable base can score higher, and the look-ahead search
+                // needs a true upper bound or it prunes windows that would match.
+                let best = prob
                     .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                    .zip(bg.0.iter())
+                    .map(|(p, b)| (p / b).ln())
+                    .max_by(|a, b| a.partial_cmp(b).unwrap())
                     .unwrap();
-                *state = *state + (p / bg.0[i]).ln();
+                *state = *state + best;
                 Some(*state)
             })
             .collect();
@@ -555,6 +560,71 @@ letter-probability matrix: alength= 4 w= 11 nsites= 14 E= 3.2e-035
             .collect::<Vec<_>>();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].log10_p_value.is_none());
+    }
+
+    #[test]
+    fn look_ahead_bound_uses_the_best_scoring_base() {
+        // A GC-rich background, as ArchR's own peak background is, and a motif whose
+        // last two positions prefer G weakly. G is the most probable base there, but
+        // because G is common in the background it is not the best-scoring one: A is.
+        let bg = BackgroundProb([0.1, 0.4, 0.4, 0.1]);
+        let motif = DNAMotif {
+            id: "weak_tail".to_string(),
+            name: None,
+            family: None,
+            probability: vec![
+                [0.90, 0.04, 0.03, 0.03],
+                [0.03, 0.90, 0.04, 0.03],
+                [0.03, 0.04, 0.90, 0.03],
+                [0.30, 0.10, 0.35, 0.25],
+                [0.30, 0.10, 0.35, 0.25],
+            ],
+        };
+        let scanner = motif.to_scanner(bg);
+        let n = scanner.motif.size();
+        let seq: &[u8] = b"ACGAAACGTTACGGGACGATACGCCGTTAGCATACGAT";
+
+        // The score of the window at `start`, straight from the definition.
+        let score_at = |start: usize| -> f64 {
+            (0..n)
+                .map(|i| {
+                    let j = match seq[start + i] {
+                        b'A' => 0,
+                        b'C' => 1,
+                        b'G' => 2,
+                        b'T' => 3,
+                        c => panic!("invalid nucleotide: {}", c as char),
+                    };
+                    (scanner.motif.probability[i][j] / scanner.background.0[j]).ln()
+                })
+                .sum()
+        };
+
+        // The look-ahead bound only prunes windows that cannot reach the threshold,
+        // so the scan must find exactly the windows that score above it. With the
+        // bound built from the most probable base instead of the best-scoring one it
+        // is not an upper bound, and windows that do reach the threshold are lost.
+        let mut found_any = false;
+        for pvalue in [1e-1_f64, 1e-2, 1e-3] {
+            let thres = scanner.cdf.prob_inverse(1.0 - pvalue);
+            let expected: Vec<usize> = (0..=seq.len() - n)
+                .filter(|&start| score_at(start) >= thres)
+                .collect();
+            let hits: Vec<usize> = scanner
+                .find(seq, pvalue, false)
+                .map(|hit| hit.position)
+                .collect();
+            assert_eq!(hits, expected, "p-value {}, threshold {}", pvalue, thres);
+            for position in &hits {
+                let hit = scanner
+                    .find(&seq[*position..*position + n], pvalue, false)
+                    .next()
+                    .unwrap();
+                assert!((hit.score - score_at(*position)).abs() < 1e-12);
+            }
+            found_any |= !expected.is_empty();
+        }
+        assert!(found_any, "the test sequence must contain at least one hit");
     }
 
     #[test]
