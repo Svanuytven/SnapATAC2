@@ -297,3 +297,57 @@ def test_coverage_counts_insertions_in_bins(tmp_path):
 
     with pytest.raises(Exception):
         sa.get_coverage(data, "chr1:1000-1100", groups, 50, "rpkm")
+
+_MEME_BODY = " 0.7 0.1 0.1 0.1\n 0.1 0.7 0.1 0.1\n"
+
+def _meme_file(path, header, body=_MEME_BODY):
+    """Write a minimal MEME file with one motif whose matrix line is `header`."""
+    path.write_text(
+        "MEME version 4\n\nALPHABET= ACGT\n\n"
+        "Background letter frequencies\nA 0.25 C 0.25 G 0.25 T 0.25\n\n"
+        f"{header}\n{body}"
+    )
+    return str(path)
+
+@pytest.mark.parametrize("name,fields", [
+    # Only `w=` is required on the matrix line; every other field is optional,
+    # so each line below belongs to a valid file.
+    ("plain", "alength= 4 w= 2 nsites= 20 E= 0"),
+    ("no_nsites", "alength= 4 w= 2"),
+    ("no_nsites_but_an_e", "alength= 4 w= 2 E= 1e-9"),
+    ("only_a_width", "w=2"),
+    # A motif is started by the token MOTIF, not by those letters anywhere in a line.
+    ("A_MOTIF_IN_THE_NAME", "alength= 4 w= 2 nsites= 20 E= 0"),
+])
+def test_read_motifs_accepts_valid_meme_files(tmp_path, name, fields):
+    header = f"MOTIF {name}\nletter-probability matrix: {fields}"
+    motifs = snap.read_motifs(_meme_file(tmp_path / "m.meme", header))
+    assert len(motifs) == 1
+    assert motifs[0].id == name
+    # The matrix itself was read, so the motif has information content.
+    assert motifs[0].info_content() > 0
+
+def test_read_motifs_reads_the_optional_second_name(tmp_path):
+    header = "MOTIF primary_id alternate_name\nletter-probability matrix: alength= 4 w= 2"
+    motif = snap.read_motifs(_meme_file(tmp_path / "m.meme", header))[0]
+    assert motif.id == "primary_id"
+    assert motif.name == "alternate_name"
+
+@pytest.mark.parametrize("header,body,expected", [
+    ("MOTIF truncated\nletter-probability matrix: alength= 4 w= 3", _MEME_BODY, "2 rows"),
+    ("MOTIF no_width\nletter-probability matrix: alength= 4 nsites= 20", _MEME_BODY, "w="),
+    ("MOTIF three_columns\nletter-probability matrix: alength= 4 w= 1", " 0.7 0.1 0.2\n", "found 3"),
+    ("MOTIF no_matrix", "", "no letter-probability matrix"),
+])
+def test_read_motifs_raises_instead_of_panicking(tmp_path, header, body, expected):
+    """A file this parser cannot read must raise, not abort the interpreter."""
+    with pytest.raises(Exception) as excinfo:
+        snap.read_motifs(_meme_file(tmp_path / "m.meme", header, body))
+    message = str(excinfo.value)
+    assert expected in message, message
+    assert type(excinfo.value).__name__ != "PanicException", message
+
+def test_read_motifs_reports_a_missing_file(tmp_path):
+    with pytest.raises(Exception) as excinfo:
+        snap.read_motifs(str(tmp_path / "does_not_exist.meme"))
+    assert "could not read motif file" in str(excinfo.value)

@@ -12,6 +12,7 @@
 
   - Fix `tl.spectral` with `sample_size` returning complex-valued embeddings with NumPy >= 2.5, which crashed on backed AnnData.
   - Fix `pl.coverage` counting fragments from every chromosome, not just the one the region is on, which gave the same track for the same window on any chromosome.
+  - Fix `read_motifs` aborting the interpreter on files it cannot read. Of the fields on MEME's `letter-probability matrix` line only `w=` is required, but the parser read the width as the text between `w=` and `nsites=`, so a valid file that omits `nsites=` but carries `E=` panicked. The parser also split the file on the letters `MOTIF` anywhere in it, so a motif whose own name contained them panicked. A motif now starts only at a line whose first token is `MOTIF`, and an unreadable file raises `ValueError` naming the line.
 
 ## Release 2.10.0 (released July 28, 2026)
 
