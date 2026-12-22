@@ -1248,3 +1248,118 @@ def test_reproducible_peaks_works_on_an_anndataset(tmp_path):
         data, reproducibility=1, min_cells=5, n_jobs=1, tempdir=str(tmp_path)
     )
     assert sorted(data.uns["reproducible_peaks"]) == ["G1", "G2"]
+
+def _annotation_genome(tmp_path):
+    """A two-gene annotation and a sequence with a GC half and an AT half.
+
+    AAA is on the forward strand at 1000-5000 with exons at its two ends, BBB on
+    the reverse strand at 20000-25000 with one exon at its start, which is its
+    right end. chr1 is GC for its first 10 kb and AT after, so GC content is
+    exactly 1 or 0 and a peak's value says which half it came from.
+    """
+    gtf = tmp_path / "anno.gtf"
+    gtf.write_text(
+        'chr1\tt\ttranscript\t1001\t5000\t.\t+\t.\tgene_id "G1"; gene_name "AAA"; transcript_id "T1";\n'
+        'chr1\tt\texon\t1001\t1200\t.\t+\t.\tgene_id "G1"; gene_name "AAA"; transcript_id "T1";\n'
+        'chr1\tt\texon\t4801\t5000\t.\t+\t.\tgene_id "G1"; gene_name "AAA"; transcript_id "T1";\n'
+        'chr1\tt\ttranscript\t20001\t25000\t.\t-\t.\tgene_id "G2"; gene_name "BBB"; transcript_id "T2";\n'
+        'chr1\tt\texon\t24801\t25000\t.\t-\t.\tgene_id "G2"; gene_name "BBB"; transcript_id "T2";\n'
+    )
+    fasta = tmp_path / "anno.fa"
+    fasta.write_text(">chr1\n" + "GC" * 5000 + "AT" * 10000 + "\n")
+    return snap.genome.Genome(
+        fasta=fasta, annotation=gtf, chrom_sizes={"chr1": 30000}
+    )
+
+def _peaks_at(summits, half_width=250):
+    return pl.DataFrame({
+        "chrom": ["chr1"] * len(summits),
+        "start": [s - half_width for s in summits],
+        "end": [s + half_width + 1 for s in summits],
+        "peak": [half_width] * len(summits),
+        "p_value": [10.0] * len(summits),
+    })
+
+def test_read_gene_annotation_reads_genes_exons_and_tss(tmp_path):
+    genome = _annotation_genome(tmp_path)
+    genes, exons, tss = sa.read_gene_annotation(str(genome.annotation))
+    # 0-based and half-open, where the GTF is 1-based and inclusive.
+    assert sorted(zip(genes["gene_name"], genes["start"], genes["end"])) == [
+        ("AAA", 1000, 5000), ("BBB", 20000, 25000)
+    ]
+    assert exons.height == 3
+    # A transcript's start is its left end going forward, its right end going back.
+    assert sorted(zip(tss["name"], tss["position"])) == [("AAA", 1000), ("BBB", 24999)]
+
+@pytest.mark.parametrize("summit,peak_type,nearest,gc", [
+    # The promoter of AAA runs to 1000 + 100, so this summit is in it even
+    # though it is also in an exon: promoter wins, as in ArchR.
+    (1100, "Promoter", "AAA", 1.0),
+    (1500, "Intronic", "AAA", 1.0),      # in the gene, past the promoter, no exon
+    (4900, "Exonic", "AAA", 1.0),        # the gene's far exon
+    (10000, "Distal", "AAA", None),      # outside both genes
+    (24000, "Intronic", "BBB", 0.0),     # in BBB, outside its promoter and exon
+    (24950, "Promoter", "BBB", 0.0),     # BBB's promoter runs back from 24999
+])
+def test_annotate_peaks_labels_the_summit(tmp_path, summit, peak_type, nearest, gc):
+    genome = _annotation_genome(tmp_path)
+    out = snap.tl.annotate_peaks(_peaks_at([summit]), genome)
+    row = out.row(0, named=True)
+    assert row["peak_type"] == peak_type
+    assert row["nearest_gene"] == nearest
+    if gc is not None:
+        assert row["gc"] == pytest.approx(gc)
+
+def test_annotate_peaks_measures_to_the_nearest_gene_and_tss(tmp_path):
+    genome = _annotation_genome(tmp_path)
+    out = snap.tl.annotate_peaks(_peaks_at([10000, 24000]), genome)
+    # AAA starts at 1000 and BBB's TSS is 24999, so 10000 is nearer AAA. BBB
+    # runs backwards, so its start is its right end: the summit at 24000 is 999
+    # from it, not the 4000 its left end would give. ArchR's
+    # `resize(genes, 1, "start")` is strand-aware in the same way.
+    assert list(out["dist_to_gene_start"]) == [9000, 999]
+    assert list(out["nearest_tss"]) == ["AAA", "BBB"]
+    assert list(out["dist_to_tss"]) == [9000, 999]
+
+def test_annotate_peaks_takes_a_dict_and_gives_one_back(tmp_path):
+    genome = _annotation_genome(tmp_path)
+    out = snap.tl.annotate_peaks(
+        {"G1": _peaks_at([1100]), "G2": _peaks_at([24000])}, genome
+    )
+    assert sorted(out) == ["G1", "G2"]
+    assert out["G1"].row(0, named=True)["peak_type"] == "Promoter"
+    assert out["G2"].row(0, named=True)["peak_type"] == "Intronic"
+
+def test_annotate_peaks_warns_about_a_chromosome_the_annotation_lacks(tmp_path, caplog):
+    genome = _annotation_genome(tmp_path)
+    peaks = _peaks_at([1100]).with_columns(pl.Series("chrom", ["chr9"]))
+    with caplog.at_level("WARNING"):
+        out = snap.tl.annotate_peaks(peaks, genome)
+    assert "no genes on chr9" in caplog.text
+    assert out.row(0, named=True)["peak_type"] == "Distal"
+    assert out.row(0, named=True)["nearest_gene"] == ""
+
+def test_annotate_peaks_runs_on_a_reproducible_peak_set(tmp_path):
+    """The two functions have to compose: real columns, real coordinates."""
+    data = _reproducible_fragments(tmp_path)
+    peaks = snap.tl.reproducible_peaks(
+        data, reproducibility=2, inplace=False, n_jobs=1, tempdir=str(tmp_path)
+    )
+    genome = snap.genome.Genome(
+        fasta=tmp_path / "big.fa",
+        annotation=tmp_path / "anno.gtf",
+        chrom_sizes={"chr1": 10_000_000},
+    )
+    (tmp_path / "big.fa").write_text(">chr1\n" + "ACGT" * 1_000_000 + "\n")
+    (tmp_path / "anno.gtf").write_text(
+        'chr1\tt\ttranscript\t999001\t1001000\t.\t+\t.\tgene_id "G"; gene_name "HIT"; transcript_id "T";\n'
+        'chr1\tt\texon\t999001\t1001000\t.\t+\t.\tgene_id "G"; gene_name "HIT"; transcript_id "T";\n'
+    )
+    out = snap.tl.annotate_peaks(peaks, genome)
+    for table in out.values():
+        assert set(table["peak_type"]) <= {"Promoter", "Exonic", "Intronic", "Distal"}
+        assert all(0.0 <= g <= 1.0 for g in table["gc"])
+        # The peak at the 1 Mb locus sits inside the gene; the one at 2 Mb does not.
+        kinds = dict(zip(table["start"], table["peak_type"]))
+        near, far = sorted(kinds)
+        assert kinds[near] == "Exonic" and kinds[far] == "Distal"
