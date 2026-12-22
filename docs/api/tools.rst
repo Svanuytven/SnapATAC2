@@ -76,3 +76,4 @@ Utilities
 
    tl.aggregate_X
    tl.aggregate_cells
+   tl.smooth
