@@ -9,6 +9,7 @@ import pytest
 from hypothesis import given, settings, HealthCheck, strategies as st
 from hypothesis.extra.numpy import *
 from scipy.sparse import csr_matrix
+import scipy.sparse as ss
 import gzip
 
 from pytest import fixture
