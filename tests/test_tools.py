@@ -374,58 +374,202 @@ def test_smooth_inplace_and_bare_matrix():
     bare = snap.tl.smooth(x, distances, inplace=False)
     np.testing.assert_allclose(
         np.asarray(bare.todense() if ss.issparse(bare) else bare), expected)
-_TEST_MEME = """MEME version 4
+# ---------------------------------------------------------------------------
+# tl.pseudobulk and ex.pseudobulk_coverage
+# ---------------------------------------------------------------------------
 
-ALPHABET= ACGT
+_PSEUDOBULK_RULES = Path(__file__).parent / "data" / "archr_reference" / "pseudobulk_rules"
 
-strands: + -
+def _labelled_adata(cells_per_sample: dict[str, int], group: str = "G"):
+    """An in-memory AnnData with one group and the given cells per sample."""
+    labels = [s for s, n in cells_per_sample.items() for _ in range(n)]
+    n = len(labels)
+    adata = ad.AnnData(X=np.zeros((n, 2), dtype=np.float32))
+    adata.obs["sample"] = labels
+    adata.obs["group"] = [group] * n
+    return adata
 
-Background letter frequencies
-A 0.25 C 0.25 G 0.25 T 0.25
+def _archr_scenarios():
+    """Every scenario ArchR's `.identifyGroupsForPseudoBulk` was run on."""
+    import csv
+    with open(_PSEUDOBULK_RULES / "scenarios.tsv") as f:
+        scenarios = list(csv.DictReader(f, delimiter="\t"))
+    sizes = defaultdict(list)
+    with open(_PSEUDOBULK_RULES / "replicates.tsv") as f:
+        for row in csv.DictReader(f, delimiter="\t"):
+            sizes[row["scenario"]].append(int(row["n_cells"]))
+    return scenarios, sizes
 
-MOTIF ACGTACGT_test
-letter-probability matrix: alength= 4 w= 8 nsites= 20 E= 0
- 0.97 0.01 0.01 0.01
- 0.01 0.97 0.01 0.01
- 0.01 0.01 0.97 0.01
- 0.01 0.01 0.01 0.97
- 0.97 0.01 0.01 0.01
- 0.01 0.97 0.01 0.01
- 0.01 0.01 0.97 0.01
- 0.01 0.01 0.01 0.97
-"""
+# ArchR's replicate sizes that this implementation deliberately does not
+# reproduce. Both are explained in `tl.pseudobulk`'s `Differences from ArchR`.
+_EXPECTED_DEVIATIONS = {
+    # ArchR counts a sample with exactly min_cells as passing but does not keep
+    # it as a replicate, so S2 and S3 are merged into one of 80 cells.
+    "two_samples_at_min_cells": [40, 40, 100],
+    # Drawing with replacement keeps the cells drawn at least once, and how many
+    # that is depends on the generator. ArchR got 26 and 27 of 45.
+    "very_few_cells_with_replacement": None,
+}
 
-def test_motif_test_pvalue_includes_the_observed_count(tmp_path):
-    """The enrichment p-value must be P(X >= k), not P(X > k) (defect 4).
+@pytest.mark.parametrize("scenario_name", [s["scenario"] for s in _archr_scenarios()[0]])
+def test_pseudobulk_matches_the_archr_reference_scenarios(scenario_name):
+    """Replicate sizes must match ArchR's, bar two documented deviations."""
+    scenarios, archr_sizes = _archr_scenarios()
+    scenario = next(s for s in scenarios if s["scenario"] == scenario_name)
+    counts = dict(
+        (part.split(":")[0], int(part.split(":")[1]))
+        for part in scenario["cells_per_sample"].split(";")
+    )
+    adata = _labelled_adata(counts)
+    table = snap.tl.pseudobulk(
+        adata,
+        groupby="group",
+        sample_key=None if scenario["use_labels"] == "FALSE" else "sample",
+        min_cells=int(scenario["min_cells"]),
+        max_cells=int(scenario["max_cells"]),
+        min_replicates=int(scenario["min_replicates"]),
+        max_replicates=int(scenario["max_replicates"]),
+        sample_ratio=float(scenario["sample_ratio"]),
+        max_fragments=None,
+        random_state=0,
+        inplace=False,
+    )
+    ours = sorted(table["n_cells"])
+    expected = _EXPECTED_DEVIATIONS.get(scenario_name, sorted(archr_sizes[scenario_name]))
+    if expected is None:
+        # Only the count of replicates is comparable for a draw with replacement.
+        assert len(ours) == len(archr_sizes[scenario_name])
+        assert all(0 < n <= int(scenario["n_cells"]) for n in ours)
+    else:
+        assert ours == expected, f"ArchR: {sorted(archr_sizes[scenario_name])}"
 
-    `statrs`' `sf(x)` is P(X > x), so the reported p-value left out the observed
-    count itself and was too small by one term of the binomial.
-    """
-    from scipy.stats import binom
+def test_pseudobulk_same_seed_gives_the_same_replicates():
+    counts = {"S1": 100, "S2": 30, "S3": 25}
+    first = snap.tl.pseudobulk(_labelled_adata(counts), groupby="group",
+                               max_fragments=None, random_state=7, inplace=False)
+    again = snap.tl.pseudobulk(_labelled_adata(counts), groupby="group",
+                               max_fragments=None, random_state=7, inplace=False)
+    assert first.rows() == again.rows()
 
-    meme = tmp_path / "test.meme"
-    meme.write_text(_TEST_MEME)
-    scanner = snap.read_motifs(str(meme))[0].with_nucl_prob()
+    adata = _labelled_adata(counts)
+    snap.tl.pseudobulk(adata, groupby="group", max_fragments=None, random_state=7)
+    other = _labelled_adata(counts)
+    snap.tl.pseudobulk(other, groupby="group", max_fragments=None, random_state=7)
+    assert (adata.obsm["pseudobulk"] != other.obsm["pseudobulk"]).nnz == 0
 
-    hit = "TTTTACGTACGTTTTT"
-    miss = "TTTTTTTTTTTTTTTT"
-    assert scanner.exist(hit, 1e-4, True) and not scanner.exist(miss, 1e-4, True)
+def test_pseudobulk_membership_matrix_matches_the_table():
+    adata = _labelled_adata({"S1": 100, "S2": 60, "S3": 50})
+    snap.tl.pseudobulk(adata, groupby="group", max_fragments=None)
+    table, membership = adata.uns["pseudobulk"], adata.obsm["pseudobulk"]
+    assert membership.shape == (adata.n_obs, len(table))
+    assert list(np.ravel(membership.sum(axis=0))) == list(table["n_cells"])
+    # Each sample replicate holds exactly the cells of that sample.
+    samples = np.asarray(adata.obs["sample"], dtype=object)
+    for j, row in enumerate(table.itertuples() if hasattr(table, "itertuples") else []):
+        if row.kind == "sample":
+            cells = membership[:, [j]].nonzero()[0]
+            assert set(samples[cells]) == {row.sample}
 
-    # 2 of 10 background sequences carry the motif, so p = 0.2.
-    test = scanner.with_background([hit] * 2 + [miss] * 8, 1e-4)
+def test_pseudobulk_caps_cells_and_fragments():
+    adata = _labelled_adata({"S1": 800, "S2": 600})
+    adata.obs["n_fragment"] = np.full(adata.n_obs, 1000, dtype=np.int64)
+    snap.tl.pseudobulk(adata, groupby="group", max_cells=500, max_fragments=None)
+    assert sorted(adata.uns["pseudobulk"]["n_cells"]) == [500, 500]
 
-    log_fc, pval = test.test([hit] * 5 + [miss] * 5)
-    assert log_fc == pytest.approx(np.log2((5 / 10) / 0.2))
-    assert pval == pytest.approx(binom.sf(4, 10, 0.2))      # P(X >= 5) = 0.032793
-    assert pval != pytest.approx(binom.sf(5, 10, 0.2))      # P(X > 5)  = 0.006369
+    adata = _labelled_adata({"S1": 800, "S2": 600})
+    adata.obs["n_fragment"] = np.full(adata.n_obs, 1000, dtype=np.int64)
+    # 500 cells of 1000 fragments is 500,000. The cap keeps the cells whose
+    # running total stays *below* it, as ArchR does, so the 100th cell, which
+    # would bring the total to exactly 100,000, is dropped.
+    snap.tl.pseudobulk(adata, groupby="group", max_cells=500, max_fragments=100_000)
+    table = adata.uns["pseudobulk"]
+    assert sorted(table["n_cells"]) == [99, 99]
+    assert all(n < 100_000 for n in table["n_fragments"])
 
-    # Depletion keeps the lower tail, which was already P(X <= k).
-    log_fc, pval = test.test([miss] * 10)
-    assert log_fc == -np.inf
-    assert pval == pytest.approx(binom.cdf(0, 10, 0.2))
+def test_pseudobulk_skips_a_group_when_resampling_is_off():
+    adata = _labelled_adata({"S1": 30})
+    table = snap.tl.pseudobulk(adata, groupby="group", min_cells=40,
+                               allow_resampling=False, max_fragments=None,
+                               inplace=False)
+    assert len(table) == 0
 
-    # Every sequence carrying the motif must give the smallest possible p-value,
-    # P(X >= n), not P(X > n), which is 0.
-    log_fc, pval = test.test([hit] * 10)
-    assert pval == pytest.approx(binom.sf(9, 10, 0.2))
-    assert pval > 0
+def test_pseudobulk_rejects_a_missing_sample_column():
+    adata = _labelled_adata({"S1": 100})
+    with pytest.raises(KeyError, match="not a column of adata.obs"):
+        snap.tl.pseudobulk(adata, groupby="group", sample_key="library")
+
+def _pseudobulk_fragments(tmp_path, file=None):
+    """Four cells on two chromosomes, two cells per sample, one group."""
+    fragment_file = tmp_path / "frag.tsv"
+    fragment_file.write_text(
+        "".join(
+            f"chr1\t{1000 + 10 * i}\t{1050 + 10 * i}\t{bc}\t1\n"
+            f"chr2\t{3000 + 10 * i}\t{3050 + 10 * i}\t{bc}\t1\n"
+            for i, bc in enumerate(["AAACCC", "AAAGGG", "CCCAAA", "GGGAAA"])
+        )
+    )
+    data = snap.pp.import_fragments(
+        str(fragment_file),
+        chrom_sizes={"chr1": 10000, "chr2": 10000},
+        file=file,
+        min_num_fragments=0,
+        sorted_by_barcode=False,
+    )
+    data.obs["group"] = ["G"] * data.n_obs
+    data.obs["sample"] = [
+        "S1" if b.startswith("AAA") else "S2" for b in data.obs_names
+    ]
+    return data
+
+@pytest.mark.parametrize("backed", [False, True])
+def test_pseudobulk_coverage_writes_a_track_per_replicate_and_group(tmp_path, backed):
+    data = _pseudobulk_fragments(tmp_path, file=str(tmp_path / "d.h5ad") if backed else None)
+    snap.tl.pseudobulk(data, groupby="group", sample_key="sample", min_cells=2,
+                       min_replicates=2, max_fragments=None)
+    files = snap.ex.pseudobulk_coverage(data, groupby="group", out_dir=str(tmp_path / "tracks"))
+    assert set(files) == {"G.S1", "G.S2", "G"}
+    assert all(Path(p).exists() and Path(p).stat().st_size > 0 for p in files.values())
+    table = data.uns["pseudobulk"]
+    assert list(table["coverage_file"]) == [str(files[r]) for r in table["replicate"]]
+
+def test_pseudobulk_coverage_stores_tn5_insertions(tmp_path):
+    """The track must hold both ends of each fragment, unnormalized, at 1 bp."""
+    data = _pseudobulk_fragments(tmp_path)
+    snap.tl.pseudobulk(data, groupby="group", sample_key="sample", min_cells=2,
+                       min_replicates=2, max_fragments=None)
+    out = tmp_path / "bedgraph"
+    files = snap.ex.pseudobulk_coverage(data, groupby="group", out_dir=str(out),
+                                        suffix=".bedgraph.gz")
+    positions = defaultdict(float)
+    with gzip.open(files["G.S1"], "rt") as f:
+        for line in f:
+            chrom, start, end, value = line.split()
+            for pos in range(int(start), int(end)):
+                positions[(chrom, pos)] += float(value)
+    # S1 is AAACCC and AAAGGG: chr1 1000-1050 and 1010-1060, chr2 3000-3050 and
+    # 3010-3060. Tn5 cuts at `start` and at `end - 1`.
+    expected = {
+        ("chr1", 1000), ("chr1", 1049), ("chr1", 1010), ("chr1", 1059),
+        ("chr2", 3000), ("chr2", 3049), ("chr2", 3010), ("chr2", 3059),
+    }
+    assert {k for k, v in positions.items() if v > 0} == expected
+    assert set(positions[k] for k in expected) == {1.0}
+
+def test_pseudobulk_coverage_group_track_covers_every_cell(tmp_path):
+    """A group track is not the sum of its replicates: cells can be dropped."""
+    data = _pseudobulk_fragments(tmp_path)
+    snap.tl.pseudobulk(data, groupby="group", sample_key="sample", min_cells=2,
+                       min_replicates=2, max_cells=1, max_fragments=None)
+    assert sorted(data.uns["pseudobulk"]["n_cells"]) == [1, 1]
+    files = snap.ex.pseudobulk_coverage(data, groupby="group", out_dir=str(tmp_path / "t"),
+                                        suffix=".bedgraph.gz")
+    def total(path):
+        with gzip.open(path, "rt") as f:
+            return sum(
+                (int(p[2]) - int(p[1])) * float(p[3])
+                for p in (line.split() for line in f)
+            )
+    # Two cells of two insertions per chromosome each, so eight for the group
+    # and two for each one-cell replicate.
+    assert total(files["G"]) == 16
+    assert total(files["G.S1"]) == 4

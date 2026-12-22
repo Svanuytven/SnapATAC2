@@ -8,3 +8,4 @@ Exporting: `ex`
 
     ex.export_fragments
     ex.export_coverage
+    ex.pseudobulk_coverage
