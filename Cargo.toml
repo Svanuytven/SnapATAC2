@@ -29,7 +29,7 @@ itertools = "0.15"
 indicatif = "0.18"
 linreg = "0.2"
 log = "0.4"
-noodles = { version = "0.104", features = ["bam", "sam"] }
+noodles = { version = "0.104", features = ["bam", "sam", "gff", "gtf"] }
 numpy = "0.29"
 num = "0.4"
 sprs = "0.11"
