@@ -47,6 +47,8 @@ Differential analysis
 .. autosummary::
    :toctree: _autosummary
 
+   tl.marker_features
+   tl.get_markers
    tl.marker_regions
    tl.diff_test
 

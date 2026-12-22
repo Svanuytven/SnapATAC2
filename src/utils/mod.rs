@@ -241,7 +241,7 @@ fn csr_to_rust<'py>(csr: &Bound<'py, PyAny>) -> PyResult<CsrMatrix<f64>> {
     Ok(CsrMatrix::new((shape[0], shape[1]), indptr, indices, data))
 }
 
-fn cast_pyarray<'py, T: Element>(arr: &Bound<'py, PyAny>) -> PyResult<Vec<T>> {
+pub(crate) fn cast_pyarray<'py, T: Element>(arr: &Bound<'py, PyAny>) -> PyResult<Vec<T>> {
     let vec = match arr.getattr("dtype")?.getattr("name")?.extract()? {
         "uint32" => arr
             .extract::<PyReadonlyArrayDyn<u32>>()?

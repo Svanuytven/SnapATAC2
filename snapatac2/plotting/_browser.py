@@ -10,6 +10,8 @@ from typing import Literal, Sequence
 
 import numpy as np
 
+from snapatac2._utils import _group_labels, _natural_key, _obs_column
+
 # The label `get_coverage` is given for cells that are not drawn. It cannot be a
 # group name: obs values are text, and no text label starts with a NUL byte.
 _EXCLUDED = "\x00excluded"
@@ -60,50 +62,6 @@ def _parse_region(region) -> tuple[str, int, int]:
             f"Region {chrom}:{start}-{end} is empty: its end must be after its start."
         )
     return str(chrom), start, end
-
-
-def _natural_key(name: str):
-    """Sort `C2` before `C10`, as ArchR's `gtools::mixedsort` does."""
-    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
-
-
-def _obs_column(adata, key: str):
-    """`adata.obs[key]`, or an AnnDataSet's column stacked from its AnnData.
-
-    :func:`~snapatac2.metrics.tsse` runs on each AnnData, not on the dataset,
-    and a dataset's own obs does not show its members' columns, so the
-    dataset falls back to `adata.adatas.obs`, which stacks them in cell order.
-    """
-    if key in adata.obs:
-        return adata.obs[key]
-    stacked = getattr(adata, "adatas", None)
-    if stacked is not None:
-        try:
-            return stacked.obs[key]
-        except Exception:  # the members lack it too
-            pass
-    raise KeyError(key)
-
-
-def _group_labels(adata, groupby) -> np.ndarray:
-    """One text label per cell, or None where the cell has no group."""
-    if isinstance(groupby, str):
-        try:
-            values = _obs_column(adata, groupby)
-        except KeyError:
-            raise KeyError(f"groupby {groupby!r} is not a column of adata.obs.") from None
-    else:
-        values = groupby
-    values = np.asarray(values, dtype=object)
-    if values.size != adata.n_obs:
-        raise ValueError(
-            f"groupby has {values.size} labels but adata has {adata.n_obs} cells."
-        )
-    out = np.empty(values.size, dtype=object)
-    for i, v in enumerate(values):
-        missing = v is None or (isinstance(v, float) and np.isnan(v))
-        out[i] = None if missing else str(v)
-    return out
 
 
 def _cell_draw(seed: int, group: str, cells: np.ndarray, max_cells: int) -> np.ndarray:
