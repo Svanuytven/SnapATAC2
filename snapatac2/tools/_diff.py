@@ -103,6 +103,10 @@ def diff_test(
     - Do NOT pass group names directly; pass cell indices, cell barcodes, or a
       Boolean mask for each group.
     - Do NOT use `covariates`; the parameter is currently not implemented.
+    - Do NOT use this to compare conditions, such as disease and control. It
+      treats every cell as a replicate, so differences between the samples
+      come out as differences between the conditions. Use
+      :func:`diff_pseudobulk`, which tests across biological samples.
     - Do NOT expect features failing `min_pct` or `min_log_fc` to appear in the
       output table.
 

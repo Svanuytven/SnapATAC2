@@ -1,0 +1,9 @@
+sample	donor	split1	split2	split3	split4	split5	split6	split7	split8
+n1	n1	case	case	case	case	case	case	case	case
+n2	n2	case	case	case	case	case	ctrl	ctrl	ctrl
+n3	n3	case	case	ctrl	ctrl	ctrl	case	case	ctrl
+n4	n4	case	ctrl	case	ctrl	ctrl	case	ctrl	case
+n5	n5	ctrl	case	case	case	case	case	case	ctrl
+n6	n6	ctrl	ctrl	ctrl	case	ctrl	ctrl	ctrl	case
+n7	n7	ctrl	ctrl	ctrl	ctrl	ctrl	ctrl	case	case
+n8	n8	ctrl	ctrl	ctrl	ctrl	case	ctrl	ctrl	ctrl

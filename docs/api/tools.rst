@@ -49,6 +49,7 @@ Differential analysis
 
    tl.marker_features
    tl.get_markers
+   tl.diff_pseudobulk
    tl.marker_regions
    tl.diff_test
 
