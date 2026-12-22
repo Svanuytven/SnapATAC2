@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from scipy.sparse import vstack
+import logging
 import numpy as np
 import scipy.sparse as ss
 
@@ -63,29 +64,94 @@ def smooth(
     else:
         return data
 
-def make_diffuse_operator(knn_d, t = 3):
+def make_diffuse_operator(knn_d, t = 3, ka: int | None = None):
     """Create a diffusion operator from a nearest-neighbor distance matrix.
 
     Use this helper to convert a KNN distance graph into a Markov matrix and
     raise it to `t` diffusion steps before smoothing feature values.
-    """
-    return make_markov_matrix(knn_d)**t
 
-def make_markov_matrix(knn_d):
+    Parameters
+    ----------
+    knn_d
+        Sparse nearest-neighbor distance matrix, cells by cells.
+    t
+        Number of diffusion steps.
+    ka
+        Rank of the neighbor whose distance sets each cell's kernel width. If
+        None, use a third of the cell's stored neighbors, at least one.
+
+    Returns
+    -------
+    scipy.sparse.spmatrix
+        Row-stochastic diffusion operator.
+    """
+    return make_markov_matrix(knn_d, ka=ka)**t
+
+def make_markov_matrix(knn_d, ka: int | None = None):
     """
     Turn a (knn) distance matrix into a markov matrix.
+
+    Each cell gets its own kernel width, the distance to its `ka`-th nearest
+    neighbor, so that the kernel follows the local density.
+
+    Parameters
+    ----------
+    knn_d
+        Sparse nearest-neighbor distance matrix, cells by cells. Distances of a
+        cell to itself are not expected to be stored; `pp.knn` does not store
+        them.
+    ka
+        Rank of the neighbor whose distance sets the kernel width. If None, use
+        a third of the cell's stored neighbors, at least one. A cell with fewer
+        stored neighbors than `ka` uses its farthest one.
+
+    Returns
+    -------
+    scipy.sparse.csr_matrix
+        Row-stochastic matrix, so it multiplies feature values from the left.
     """
+    if ka is not None and ka < 1:
+        raise ValueError(f"ka must be at least 1, got {ka}")
+    knn_d = knn_d.tocsr()
     rows = []
+    n_degenerate = 0
     for i in range(knn_d.shape[0]):
         row = knn_d.getrow(i)
-        # local nearest neighbor for estimating local density
-        ka = int(row.nnz / 3)
+        if row.nnz == 0:
+            raise ValueError(
+                f"cell {i} has no neighbors in the distance graph. Build the "
+                "graph again with `pp.knn` or drop isolated cells before "
+                "smoothing."
+            )
+        # local nearest neighbor for estimating local density. A third of the
+        # neighbors as before, but never zero: at zero the index below wrapped
+        # round to the farthest neighbor, the opposite of a local width.
+        k = max(1, row.nnz // 3) if ka is None else min(ka, row.nnz)
         # set sigma for each cell i to the distance to its kath nearest neighbor
-        # FIXME: corner case where sigma == 0
-        sigma = np.sort(row.data)[ka - 1]
+        sigma = np.sort(row.data)[k - 1]
+        if sigma == 0:
+            # `k` or more neighbors sit exactly on this cell, which happens
+            # when cells share an embedding. Dividing by zero makes those same
+            # neighbors nan, and `t` diffusion steps carry each nan `t` hops
+            # out, so fall back to the nearest neighbor that is not on top of
+            # it.
+            apart = row.data[row.data > 0]
+            if apart.size == 0:
+                # Every stored neighbor is at distance 0, so no distance is
+                # left to weight by and equal weights are all that remain.
+                row.data = np.ones_like(row.data)
+                rows.append(row)
+                n_degenerate += 1
+                continue
+            sigma = apart.min()
         # apply guassian kernel to get the affinity matrix
         row.data = np.exp(-np.square(row.data / sigma))
         rows.append(row)
+    if n_degenerate:
+        logging.warning(
+            "%d cells have every neighbor at distance 0 and were given equal "
+            "weights. Check the embedding for duplicated cells.", n_degenerate,
+        )
     affinity = vstack(rows, format="csr")
 
     # symmetrize the affinity matrix
