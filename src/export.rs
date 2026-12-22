@@ -242,6 +242,139 @@ fn get_coverage_helper<A: SnapData>(
 }
 
 
+/// Centred window sums of each group's insertions over one region.
+///
+/// For each group, the largest sum of a window reaching `left` bases left and
+/// `right` bases right of each base, over each stretch of `step` bases of the
+/// region, the last cut at its end (`snapatac2_core::export::window_maxima`).
+/// Only the insertions within reach of the region are kept, so memory grows
+/// with them, not with the width of the region. `normalization="cpm"` divides
+/// each group by its insertions over the whole genome, per million, as
+/// `get_coverage` does.
+#[pyfunction]
+#[pyo3(signature = (adata, region, groups, left, right, step, normalization=Some("cpm".to_owned())))]
+pub fn get_window_coverage(
+    adata: AnnDataLike,
+    region: &str,
+    groups: Vec<String>,
+    left: u64,
+    right: u64,
+    step: u64,
+    normalization: Option<String>,
+) -> Result<HashMap<String, Vec<f64>>> {
+    let normalization = match normalization.as_deref() {
+        None => None,
+        Some(x) if x.eq_ignore_ascii_case("cpm") => Some(Normalization::CPM),
+        Some(x) => bail!("unknown normalization method for get_window_coverage: {}", x),
+    };
+    macro_rules! run {
+        ($data:expr) => {
+            get_window_coverage_helper($data, region, &groups, left, right, step, normalization)
+        };
+    }
+    crate::with_anndata!(&adata, run)
+}
+
+fn get_window_coverage_helper<A: SnapData>(
+    adata: &A,
+    region: &str,
+    groups: &[String],
+    left: u64,
+    right: u64,
+    step: u64,
+    normalization: Option<Normalization>,
+) -> Result<HashMap<String, Vec<f64>>> {
+    ensure!(
+        adata.n_obs()? == groups.len(),
+        "Length of groups must match number of cells"
+    );
+    ensure!(step >= 1, "step must be at least 1");
+    let region = GenomicRange::from_str(region)
+        .map_err(|_| anyhow!("could not read '{}' as chrom:start-end", region))?;
+    ensure!(
+        region.end() > region.start(),
+        "region {} is empty: its end must be after its start",
+        region.pretty_show()
+    );
+    // Insertions this far outside the region still reach a window inside it.
+    let lo = region.start().saturating_sub(left);
+    let hi = region.end() + right;
+    let mut totals: HashMap<String, u64> = HashMap::new();
+    let mut found: HashMap<String, Vec<u64>> = HashMap::new();
+    adata
+        .get_fragment_iter(1000)?
+        .into_fragment_groups(|i| &groups[i])
+        .try_for_each(|frags| {
+            frags?.into_iter().for_each(|(k, frags)| {
+                let total = totals.entry(k.to_string()).or_insert(0);
+                let positions = found.entry(k.to_string()).or_default();
+                frags.iter().for_each(|(_, f)| {
+                    let (first, second) = insertion_positions(f);
+                    // As in `get_coverage`, the total counts every insertion of
+                    // the group, the CPM denominator.
+                    let here = f.chrom() == region.chrom();
+                    std::iter::once(first).chain(second).for_each(|pos| {
+                        *total += 1;
+                        if here && pos >= lo && pos < hi {
+                            positions.push(pos);
+                        }
+                    });
+                });
+            });
+            anyhow::Ok(())
+        })?;
+
+    Ok(found
+        .into_iter()
+        .map(|(k, mut positions)| {
+            positions.sort_unstable();
+            // One entry per position, holding its number of insertions.
+            let mut bases: Vec<(u64, f64)> = Vec::new();
+            for pos in positions {
+                match bases.last_mut() {
+                    Some((at, n)) if *at == pos => *n += 1.0,
+                    _ => bases.push((pos, 1.0)),
+                }
+            }
+            let mut sums = snapatac2_core::export::window_maxima(
+                &bases,
+                region.start(),
+                region.end(),
+                left,
+                right,
+                step,
+            );
+            if let Some(Normalization::CPM) = normalization {
+                let total = totals[&k] as f64 / 1e6;
+                if total > 0.0 {
+                    sums.iter_mut().for_each(|x| *x /= total);
+                }
+            }
+            (k, sums)
+        })
+        .collect())
+}
+
+/// Centred window sums of stored bigWig tracks over one region, one vector
+/// per file: for each stretch of `step` bases, the largest sum of a window
+/// reaching `left` bases left and `right` bases right of a base
+/// (`snapatac2_core::export::window_maxima`). Memory grows with the values
+/// stored near the region, not with its width.
+#[pyfunction]
+#[pyo3(signature = (files, region, left, right, step))]
+pub fn read_coverage_window(
+    files: Vec<String>,
+    region: &str,
+    left: u64,
+    right: u64,
+    step: u64,
+) -> Result<Vec<Vec<f64>>> {
+    let region = GenomicRange::from_str(region)
+        .map_err(|_| anyhow!("could not read '{}' as chrom:start-end", region))?;
+    snapatac2_core::export::read_coverage_window(&files, &region, left, right, step)
+}
+
+
 /// Read binned coverage of one region from stored bigWig tracks.
 ///
 /// One vector per file, in the order the files are given, each holding

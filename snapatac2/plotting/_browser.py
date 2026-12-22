@@ -1,6 +1,7 @@
 """Genome browser tracks, after ArchR's `plotBrowserTrack`."""
 from __future__ import annotations
 
+import functools
 import logging
 import re
 import zlib
@@ -130,6 +131,7 @@ def _track_values(
     normalize: Literal["cpm", "tss"] | None = "cpm",
     max_cells: int | None = None,
     seed: int = 0,
+    window: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Binned, normalized Tn5 insertions of each group over one region.
 
@@ -137,6 +139,12 @@ def _track_values(
     edges, `start` to `end` in steps of `bin_size` with the last bin cut at
     `end`. Every number on a browser track comes from here, so this is what the
     tests check against an independent count of insertions.
+
+    With `window`, a bin's value is instead the largest sum of a window of
+    `window` bases centred on one of its bases, as RcppRoll's centred
+    `roll_sum` reaches: `(window - 1) // 2` bases left, the rest right. Rust
+    sums those from the insertions within reach of the region, so memory
+    grows with the insertions there, not with the region's width.
     """
     import snapatac2._snapatac2 as internal
 
@@ -148,6 +156,9 @@ def _track_values(
         raise ValueError(f"max_cells must be at least 1, got {max_cells}.")
 
     region = f"{chrom}:{start}-{end}"
+    if window is not None:
+        left = (window - 1) // 2
+        right = window - 1 - left
     n_bins = -(-(end - start) // bin_size)
     edges = np.minimum(start + bin_size * np.arange(n_bins + 1), end)
     cells = {g: np.flatnonzero(labels == g) for g in show}
@@ -166,7 +177,11 @@ def _track_values(
                 "ex.pseudobulk_coverage returned, with the same groupby."
             )
         files = [str(tracks[g]) for g in show]
-        raw = np.asarray(internal.read_coverage_region(files, region, bin_size), dtype=float)
+        if window is None:
+            raw = internal.read_coverage_region(files, region, bin_size)
+        else:
+            raw = internal.read_coverage_window(files, region, left, right, bin_size)
+        raw = np.asarray(raw, dtype=float).reshape(len(show), n_bins)
         if normalize == "cpm":
             # The group's library is the track's own total, so the scaling holds
             # whatever cells or blacklist the track was written with.
@@ -181,9 +196,13 @@ def _track_values(
         # `get_coverage` divides by each group's insertions over the whole
         # genome, counting only the cells it is given, so a subsample is scaled
         # by its own library, as ArchR scales by the cells it sampled.
-        result = internal.get_coverage(
-            adata, region, list(use), bin_size, "cpm" if normalize == "cpm" else None
-        )
+        how = "cpm" if normalize == "cpm" else None
+        if window is None:
+            result = internal.get_coverage(adata, region, list(use), bin_size, how)
+        else:
+            result = internal.get_window_coverage(
+                adata, region, list(use), left, right, bin_size, how
+            )
         raw = np.array(
             [np.asarray(result.get(g, np.zeros(n_bins)), dtype=float) for g in show]
         ).reshape(len(show), n_bins)
@@ -245,14 +264,28 @@ def _axis_top(values: np.ndarray, ylim) -> tuple[float, float]:
 
 
 def _read_genes(genes):
-    """Genes and exons as polars frames, from a Genome, a path or a pair."""
-    import snapatac2 as snap
+    """Genes and exons as polars frames, from a Genome, a path or a pair.
+
+    A file is parsed once and kept until it changes: GENCODE's hg38 annotation,
+    which `snap.genome.hg38` points to, takes about 5 s to read, and every
+    figure of a session would pay that again.
+    """
     from snapatac2.genome import Genome
 
     if isinstance(genes, tuple) and len(genes) >= 2:
         return genes[0], genes[1]
-    path = genes.annotation if isinstance(genes, Genome) else genes
-    table, exons, _ = snap.read_gene_annotation(str(Path(path)))
+    path = Path(genes.annotation if isinstance(genes, Genome) else genes).resolve()
+    stat = path.stat()
+    return _read_annotation(str(path), stat.st_mtime_ns, stat.st_size)
+
+
+@functools.lru_cache(maxsize=1)
+def _read_annotation(path: str, mtime_ns: int, size: int):
+    """`read_gene_annotation`'s genes and exons. The file's modification time
+    and size are part of the cache key, so an edited file is read again."""
+    import snapatac2 as snap
+
+    table, exons, _ = snap.read_gene_annotation(path)
     return table, exons
 
 
@@ -403,6 +436,8 @@ def _palette(palette, every: list[str], show: list[str]) -> dict:
     import matplotlib
 
     if isinstance(palette, dict):
+        # Labels are text, so a palette keyed on cluster numbers still matches.
+        palette = {str(k): v for k, v in palette.items()}
         missing = [g for g in show if g not in palette]
         if missing:
             raise ValueError(f"palette has no colour for {', '.join(missing)}.")
@@ -432,47 +467,22 @@ def _window_values(
     the region, so the curve reaches its edges, where Signac drops the windows
     that run off them.
 
-    Returns the drawn positions and the values, one row per group of `show`,
-    after `_thin`. `kwargs` go to `_track_values`, which normalizes each base.
+    Signac then draws a random sample of 3,000 positions (`slice_sample` after
+    `set.seed(1234)`), which can miss a peak narrower than the gaps between
+    them. Here the region is cut into at most `max_points` stretches of equal
+    length and each is drawn at its centre with its largest window sum, which
+    loses no peak, lowers none, and needs no seed.
+
+    Returns the drawn positions and the values, one row per group of `show`.
+    `kwargs` go to `_track_values`, which sums and normalizes them.
     """
     if window < 1:
         raise ValueError(f"bin_size must be at least 1, got {window}.")
-    left = (window - 1) // 2
-    right = window - 1 - left
-    q_start = max(start - left, 0)
-    per_base, _ = _track_values(
-        adata, chrom, q_start, end + right, labels, show, bin_size=1, **kwargs
+    step = max(1, -(-(end - start) // max_points))
+    values, edges = _track_values(
+        adata, chrom, start, end, labels, show, bin_size=step, window=window, **kwargs
     )
-    # Bases before the chromosome start hold nothing.
-    per_base = np.pad(per_base, ((0, 0), (left - (start - q_start), 0)))
-    csum = np.zeros((per_base.shape[0], per_base.shape[1] + 1))
-    np.cumsum(per_base, axis=1, out=csum[:, 1:])
-    # A window of zeros adds exact zeros to the running sum, so an empty window
-    # comes out exactly 0, not as rounding noise.
-    width = end - start
-    sums = csum[:, window:window + width] - csum[:, :width]
-    return _thin(start, sums, max_points)
-
-
-def _thin(x0: int, sums: np.ndarray, max_points: int = _MAX_POINTS):
-    """At most `max_points` points per row, each the maximum of its stretch of bases.
-
-    Signac draws a random sample of 3,000 positions (`slice_sample` after
-    `set.seed(1234)`), which can miss a peak narrower than the gaps between
-    them. Keeping each stretch's maximum loses no peak, lowers none, and needs
-    no seed. Returns the centre of each stretch and its maximum.
-    """
-    n, width = sums.shape
-    step = max(1, -(-width // max_points))
-    n_out = -(-width // step)
-    # Values are never negative, so the zeros padding the last stretch cannot
-    # become its maximum unless the stretch holds nothing.
-    padded = np.zeros((n, n_out * step))
-    padded[:, :width] = sums
-    thinned = padded.reshape(n, n_out, step).max(axis=2)
-    lo = x0 + step * np.arange(n_out)
-    hi = np.minimum(lo + step, x0 + width)
-    return (lo + hi) / 2, thinned
+    return (edges[:-1] + edges[1:]) / 2, values
 
 
 def _text_width(text: str, size: float, italic: bool = False) -> float:
@@ -718,7 +728,8 @@ def browser_tracks(
         `groupby`, so a group keeps its colour when others are left out.
     height_ratios
         Heights of the coverage, gene and peak panels, top to bottom. None is
-        Signac's: 10, 3 and 1.
+        Signac's: 10, 3 and 1. The coverage panel grows past 10 groups and the
+        gene panel past two rows of genes, so neither gets crowded.
     style
         ``"signac"`` or ``"archr"``: how the coverage is summed, as described
         above.
@@ -765,7 +776,8 @@ def browser_tracks(
 
     labels = _group_labels(adata, groupby)
     every = sorted({x for x in labels if x is not None}, key=_natural_key)
-    show = list(groups) if groups is not None else every
+    # Labels are text (`_group_labels`), so groups given as numbers match too.
+    show = [str(g) for g in groups] if groups is not None else every
     unknown = [g for g in show if g not in set(every)]
     if unknown:
         raise ValueError(f"groupby has no group {', '.join(map(str, unknown))}.")
@@ -842,7 +854,10 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
 
     # Top to bottom: the coverage, genes and peaks, 11 pt apart as patchwork
     # stacks plots, then the x axis under the last one.
-    blocks = [heights[0]]
+    # The groups share the coverage panel, so past 10 of them each would
+    # get less than about 25 pt, and the strips would run into each other.
+    # The panel grows instead.
+    blocks = [heights[0] * max(1.0, len(show) / 10)]
     if gene_rows:
         # Signac keeps the gene panel at 3 whatever the rows, which crowds a
         # label onto the exons of its gene by the third row. Past two rows the
@@ -936,7 +951,11 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
             y = row + 1
             bodies.append([(gl, y), (gr, y)])
             body_colours.append(colour)
-            for a, b in zip(e_start[e_name == name], e_end[e_name == name]):
+            # Exons are matched by name, which GENCODE gives to more than one
+            # gene (122 names in v41, 84 pairs within 100 kb), so the span keeps
+            # another copy's exons off this row.
+            mine = (e_name == name) & (e_start >= gl) & (e_end <= gr)
+            for a, b in zip(e_start[mine], e_end[mine]):
                 exons.append([(a, y), (b, y)])
                 exon_colours.append(colour)
             ticks = list(gl + tick * np.arange(int((gr - gl) // tick) + 1)) if gr - gl > tick else [gr]

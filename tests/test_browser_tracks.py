@@ -27,8 +27,8 @@ from snapatac2.plotting._browser import (
     _hue_pal,
     _pack_rows,
     _parse_region,
+    _read_genes,
     _signif,
-    _thin,
     _track_values,
     _window_values,
 )
@@ -106,6 +106,16 @@ def _window_count(rows, barcodes, chrom, start, end, window):
     left, right = (window - 1) // 2, window // 2
     per_base = _count(rows, barcodes, chrom, start - left, end + right, 1)
     return np.lib.stride_tricks.sliding_window_view(per_base, window).sum(axis=1)
+
+
+def _thinned(sums, x0, max_points):
+    """Each stretch's centre and largest value, the plain way: the region is cut
+    into at most `max_points` stretches of equal length, the last cut short."""
+    width = sums.shape[1]
+    step = max(1, -(-width // max_points))
+    lo = np.arange(0, width, step)
+    hi = np.minimum(lo + step, width)
+    return x0 + (lo + hi) / 2, np.array([[r[a:b].max() for a, b in zip(lo, hi)] for r in sums])
 
 
 def _total(rows, barcodes):
@@ -568,31 +578,53 @@ def test_window_values_reject_an_empty_window(tmp_path):
         _window_values(adata, "chr1", 1000, 3000, labels, ["A"], window=0)
 
 
-def test_thin_keeps_every_base_of_a_narrow_region():
-    sums = np.arange(12, dtype=float).reshape(2, 6)
-    x, kept = _thin(100, sums, max_points=6)
-    np.testing.assert_array_equal(x, 100.5 + np.arange(6))
-    np.testing.assert_array_equal(kept, sums)
-
-
-def test_thin_keeps_the_maximum_of_each_stretch():
+@pytest.mark.parametrize("stored", [False, True])
+def test_window_values_keep_the_maximum_of_each_stretch(tmp_path, stored):
     """Signac draws 3,000 random positions, which can miss a 1 bp peak. The
-    maximum of each stretch of bases cannot: every spike survives at full height."""
-    rng = np.random.default_rng(3)
-    width = 10_001
-    sums = np.zeros((2, width))
-    spikes = rng.choice(width, size=50, replace=False)
-    sums[0, spikes] = rng.uniform(1, 10, spikes.size)
-    sums[1] = rng.uniform(0, 1, width)
-    x, kept = _thin(5000, sums, max_points=4000)
-    # Stretches of 3 bases, the last holding the 2 left over.
-    assert kept.shape == (2, 3334)
-    np.testing.assert_array_equal(x[:2], [5001.5, 5004.5])
-    assert x[-1] == 5000 + (9999 + 10_001) / 2
-    for i in range(kept.shape[1]):
-        np.testing.assert_array_equal(kept[:, i], sums[:, 3 * i:3 * i + 3].max(axis=1))
-    assert np.isin(sums[0, spikes], kept[0]).all()
-    assert kept[0].max() == sums[0].max()
+    largest window sum of each stretch cannot: every peak survives at full
+    height. Rust thins the sums; this checks it against every base's sum,
+    from the fragments and from stored tracks, with stretches that divide the
+    region evenly and a last one cut short."""
+    adata, rows = _data(tmp_path)
+    labels = _group_labels(adata, "grp")
+    show = ["A", "B", "C"]
+    tracks = None
+    if stored:
+        snap.tl.pseudobulk(adata, groupby="grp", sample_key=None, min_cells=2)
+        tracks = snap.ex.pseudobulk_coverage(adata, groupby="grp", out_dir=str(tmp_path / "t"))
+    start, end = 500, 4100
+    every_base = np.array([
+        _window_count(rows, _members(adata, labels, g), "chr1", start, end, 100) for g in show
+    ])
+    for max_points in (7, 100, 1200, 3599, 3600, 10_000):
+        x, kept = _window_values(adata, "chr1", start, end, labels, show, window=100,
+                                 max_points=max_points, tracks=tracks, normalize=None)
+        expected_x, expected = _thinned(every_base, start, max_points)
+        np.testing.assert_array_equal(x, expected_x)
+        np.testing.assert_array_equal(kept, expected)
+        assert kept.max() == every_base.max()
+
+
+def test_window_values_cost_the_insertions_not_the_width(tmp_path):
+    """A region 50 Mb wide, far past the 10 kb chromosome, is summed from the
+    insertions near it. The whole-base arrays this used to build would take
+    about 6 GB here; now it is the 4,000 points drawn."""
+    adata, rows = _data(tmp_path)
+    labels = _group_labels(adata, "grp")
+    show = ["A", "B", "C"]
+    snap.tl.pseudobulk(adata, groupby="grp", sample_key=None, min_cells=2)
+    tracks = snap.ex.pseudobulk_coverage(adata, groupby="grp", out_dir=str(tmp_path / "t"))
+    every_base = np.array([
+        _window_count(rows, _members(adata, labels, g), "chr1", 0, 10_000, 100) for g in show
+    ])
+    for source in (None, tracks):
+        x, kept = _window_values(adata, "chr1", 0, 50_000_000, labels, show, window=100,
+                                 tracks=source, normalize=None)
+        assert kept.shape == (3, 4000) and x[0] == 6250  # stretches of 12,500 bases
+        # The first stretch holds the whole chromosome and its tallest window;
+        # past it there is nothing.
+        np.testing.assert_array_equal(kept[:, 0], every_base.max(axis=1))
+        assert not kept[:, 1:].any()
 
 
 def test_hue_pal_is_ggplot2s_default_palette():
@@ -636,11 +668,11 @@ def _hex(colour):
     return to_hex(colour).upper()
 
 
-@pytest.mark.parametrize("backed", [False, True])
-def test_signac_style_draws_what_window_values_computed(tmp_path, backed):
+@pytest.mark.parametrize("kind", ["memory", "backed", "dataset"])
+def test_signac_style_draws_what_window_values_computed(tmp_path, kind):
     """The default: a sliding window in Signac's panels and colours, genes above peaks."""
     pytest.importorskip("matplotlib")
-    adata, _ = _data(tmp_path, file=tmp_path / "d.h5ad" if backed else None)
+    adata, _ = _backend(tmp_path, kind)
     out = tmp_path / "tracks.pdf"
     fig = snap.pl.browser_tracks(
         adata, "chr1:1000-4000", groupby="grp", peaks=_PEAKS,
@@ -699,7 +731,7 @@ def test_signac_style_draws_what_window_values_computed(tmp_path, backed):
         assert len(ax.patches) == 2
         assert all(p.get_alpha() == 0.2 for p in ax.patches)
     assert not gene_axis.patches and not peak_axis.patches
-    if backed:
+    if kind != "memory":
         adata.close()
 
 
@@ -787,6 +819,76 @@ def test_both_styles_draw_the_same_genes_peaks_and_axes(tmp_path):
     assert first_lines[0] == first_lines[1] == ["Insertions per million", "Genes", "Peaks"]
     assert signac.axes[-1].get_xlabel() == archr.axes[-1].get_xlabel() == "chr1 position (bp)"
     assert list(signac.axes[-1].get_xticks()) == list(archr.axes[-1].get_xticks())
+
+
+def test_gene_panel_draws_only_a_genes_own_exons(tmp_path):
+    """GENCODE gives one name to more than one gene, sometimes close together.
+    Exons are matched by name, so each row keeps to its own gene's span."""
+    pytest.importorskip("matplotlib")
+    adata, _ = _data(tmp_path)
+    # The two overlap, so they are drawn on two rows.
+    genes = pl.DataFrame({
+        "chrom": ["chr1", "chr1"], "start": [1200, 2600], "end": [2700, 3900],
+        "strand": ["+", "+"], "gene_name": ["U6", "U6"], "gene_id": ["g1", "g2"],
+    })
+    exons = pl.DataFrame({
+        "chrom": ["chr1"] * 4, "start": [1200, 2400, 2800, 3700],
+        "end": [1300, 2500, 2900, 3900], "gene_name": ["U6"] * 4,
+    })
+    fig = snap.pl.browser_tracks(adata, "chr1:1000-4000", groupby="grp", peaks=None,
+                                 genes=(genes, exons))
+    exon_lines, bodies, _ = fig.axes[3].collections
+    rows = {round(s[0, 1]): (s[0, 0], s[1, 0]) for s in bodies.get_segments()}
+    assert sorted(rows.values()) == [(1200, 2700), (2600, 3900)]
+    drawn = sorted((s[0, 0], s[1, 0], round(s[0, 1])) for s in exon_lines.get_segments())
+    # Each exon once, on the row of the gene that holds it.
+    assert [(a, b) for a, b, _ in drawn] == [(1200, 1300), (2400, 2500), (2800, 2900), (3700, 3900)]
+    for a, b, row in drawn:
+        left, right = rows[row]
+        assert left <= a and b <= right
+
+
+def test_coverage_panel_grows_past_ten_groups(tmp_path):
+    """Thirty groups get the room ten do, rather than strips that overlap."""
+    pytest.importorskip("matplotlib")
+    path = tmp_path / "many.tsv"
+    _write_fragments(path, n_cells=40)
+    adata = _import(path)
+    facet_pt = {}
+    for n in (3, 10, 30):
+        labels = [f"C{int(b[-2:]) % n}" for b in adata.obs_names]
+        fig = snap.pl.browser_tracks(adata, "chr1:1000-4000", groupby=labels, peaks=None)
+        assert len(fig.axes) == n
+        facet_pt[n] = fig.axes[0].get_position().height * fig.get_figheight() * 72
+        if n <= 10:
+            assert tuple(fig.get_size_inches()) == pytest.approx((7, 4.3))
+    assert facet_pt[3] > facet_pt[10] > 24
+    assert facet_pt[30] == pytest.approx(facet_pt[10], abs=2)
+
+
+def test_browser_tracks_take_numbers_for_groups(tmp_path):
+    """Labels are drawn as text, so groups and palette keys may be numbers."""
+    pytest.importorskip("matplotlib")
+    adata, _ = _data(tmp_path)
+    numbers = [int(b[-2:]) % 3 for b in adata.obs_names]
+    fig = snap.pl.browser_tracks(adata, "chr1:1000-4000", groupby=numbers, groups=[2, 0],
+                                 palette={0: "red", 2: "blue"}, peaks=None)
+    assert [ax.texts[0].get_text() for ax in fig.axes] == ["2", "0"]
+    assert [_hex(ax.collections[0].get_facecolor()[0]) for ax in fig.axes] == [
+        "#0000FF", "#FF0000",
+    ]
+
+
+def test_read_genes_parses_a_file_once_until_it_changes(tmp_path):
+    """GENCODE's hg38 annotation takes seconds to parse, so it is kept between
+    figures, and read again once the file is edited."""
+    gtf = tmp_path / "genes.gtf"
+    line = 'chr1\tt\t{}\t101\t900\t.\t+\t.\tgene_id "G1"; gene_name "{}"; transcript_id "a";\n'
+    gtf.write_text(line.format("transcript", "ONE") + line.format("exon", "ONE"))
+    first = _read_genes(gtf)
+    assert _read_genes(str(gtf))[0] is first[0]
+    gtf.write_text(line.format("transcript", "OTHER") + line.format("exon", "OTHER"))
+    assert list(_read_genes(gtf)[0]["gene_name"]) == ["OTHER"]
 
 
 def test_browser_tracks_finds_a_genes_window(tmp_path):
