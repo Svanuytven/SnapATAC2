@@ -483,7 +483,13 @@ impl PyDNAMotifTest {
         let log_fc = ((occurrence as f64 / n as f64) / p).log2();
         let bion = Binomial::new(p, n).unwrap();
         let pval = if log_fc >= 0.0 {
-            bion.sf(occurrence)
+            // P(X >= occurrence). `sf(x)` is P(X > x), so it is asked about one
+            // fewer; seeing at least nothing has probability 1.
+            if occurrence == 0 {
+                1.0
+            } else {
+                bion.sf(occurrence - 1)
+            }
         } else {
             bion.cdf(occurrence)
         };
