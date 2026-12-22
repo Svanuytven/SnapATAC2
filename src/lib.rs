@@ -1,3 +1,4 @@
+mod annotation;
 mod call_peaks;
 mod embedding;
 mod export;
@@ -65,6 +66,8 @@ fn _snapatac2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(call_peaks::create_fwtrack_obj, m)?)?;
     m.add_function(wrap_pyfunction!(call_peaks::fetch_peaks, m)?)?;
     m.add_function(wrap_pyfunction!(call_peaks::py_merge_peaks, m)?)?;
+    m.add_function(wrap_pyfunction!(call_peaks::nonoverlapping_peak_indices, m)?)?;
+    m.add_function(wrap_pyfunction!(annotation::read_gene_annotation, m)?)?;
     m.add_function(wrap_pyfunction!(call_peaks::find_reproducible_peaks, m)?)?;
     m.add_function(wrap_pyfunction!(call_peaks::call_peaks_bulk, m)?)?;
 

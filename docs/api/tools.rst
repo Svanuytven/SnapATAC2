@@ -37,6 +37,8 @@ Peak calling
 
    tl.pseudobulk
    tl.macs3
+   tl.reproducible_peaks
+   tl.annotate_peaks
    tl.merge_peaks
 
 Differential analysis

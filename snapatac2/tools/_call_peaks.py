@@ -5,6 +5,7 @@ from snapatac2._snapatac2 import AnnData, AnnDataSet
 import snapatac2._snapatac2 as _snapatac2
 import logging
 from math import ceil
+from typing import Sequence
 from snapatac2.genome import Genome
 
 
@@ -70,6 +71,8 @@ def macs3(
     reproducibility: int | float | str = 2,
     max_frag_size: int | None = None,
     selections: set[str] | None = None,
+    genome_size: int | None = None,
+    exclude_chroms: "Sequence[str] | None" = None,
     nolambda: bool = False,
     shift: int = -100,
     extsize: int = 200,
@@ -127,6 +130,15 @@ def macs3(
         fragments.
     selections : set[str] | None
         Subset of group names to call. Ignored when `groupby` is None.
+    genome_size : int | None
+        MACS3's effective genome size. If None, the summed length of the
+        chromosomes used, which `exclude_chroms` shrinks. ArchR hard-codes
+        2.7e9 for human and 1.87e9 for mouse, the mappable fraction, so a
+        summed length gives a background rate about 13% lower.
+    exclude_chroms : Sequence[str] | None
+        Chromosomes to leave out of peak calling. ArchR's default is chrM,
+        whose reads are not chromatin, and chrY, which mismaps in samples that
+        have none. None keeps every chromosome.
     nolambda : bool
         If True, disable MACS3 local lambda bias correction.
     shift : int
@@ -193,9 +205,27 @@ def macs3(
     options.log_qvalue = log(qvalue, 10) * -1
     options.PE_MODE = False
 
-    options.gsize = adata.uns["reference_sequences"][
-        "reference_seq_length"
-    ].sum()  # Estimated genome size
+    sequences = adata.uns["reference_sequences"]
+    excluded = set(exclude_chroms or ())
+    if excluded:
+        names = list(sequences["reference_seq_name"])
+        missing = excluded.difference(names)
+        if missing:
+            logging.warning(
+                "exclude_chroms names %s, which the reference does not have.",
+                ", ".join(sorted(missing)),
+            )
+        kept = [n not in excluded for n in names]
+        if not any(kept):
+            raise ValueError("exclude_chroms leaves no chromosome to call peaks on.")
+    else:
+        kept = None
+    if genome_size is None:
+        lengths = list(sequences["reference_seq_length"])
+        genome_size = sum(
+            l for l, k in zip(lengths, kept) if k
+        ) if kept is not None else sum(lengths)
+    options.gsize = genome_size  # Estimated genome size
     options.maxgap = (
         30  # The maximum allowed gap between two nearby regions to be merged
     )
@@ -227,6 +257,19 @@ def macs3(
         logging.info("Exporting fragments...")
         group_names = list(set(groupby))
         group_idx = {g: str(i) for i, g in enumerate(group_names)}
+        # `selections` names groups, but the labels handed to the exporter are
+        # indices, so it has to be translated or it matches nothing and the
+        # call quietly returns no peaks at all.
+        if selections is not None:
+            unknown = set(selections).difference(group_names)
+            if unknown:
+                logging.warning(
+                    "selections names %s, which is not in groupby.",
+                    ", ".join(sorted(map(str, unknown))),
+                )
+            selections = {group_idx[x] for x in selections if x in group_idx}
+            if not selections:
+                raise ValueError("selections names no group that is in groupby.")
         fragments = _snapatac2.export_tags(
             adata,
             tmpdirname,
@@ -234,6 +277,7 @@ def macs3(
             replicate,
             max_frag_size,
             selections,
+            {str(c) for c in excluded} if excluded else None,
         )
 
         def _call_peaks(tags):
@@ -294,6 +338,7 @@ def merge_peaks(
     peaks: dict[str, "polars.DataFrame"],
     chrom_sizes: dict[str, int] | Genome,
     half_width: int = 250,
+    rank_by: str = "p_value",
 ) -> "polars.DataFrame":
     """Merge group-specific peak calls into a non-overlapping peak set.
 
@@ -326,6 +371,14 @@ def merge_peaks(
     half_width : int
         Number of bases added on each side of each summit before overlap
         resolution.
+    rank_by : str
+        Column that decides which of two overlapping peaks is kept, highest
+        first. `"p_value"` is `-log10(p)` and is what this function has always
+        done. `"group_score_quantile"`, written by
+        :func:`reproducible_peaks`, is what ArchR ranks its union peak set by:
+        the quantile a peak reached within its own group, so a group with
+        deeper coverage does not win every contest. Any other numeric column of
+        the input works too.
 
     Returns
     -------
@@ -345,6 +398,7 @@ def merge_peaks(
     >>> merged.height > 0
     True
     """
+    import numpy as np
     import pandas as pd
     import polars as pl
 
@@ -355,7 +409,41 @@ def merge_peaks(
         k: pl.from_pandas(v) if isinstance(v, pd.DataFrame) else v
         for k, v in peaks.items()
     }
-    return _snapatac2.py_merge_peaks(peaks, chrom_sizes, half_width)
+    if rank_by == "p_value":
+        return _snapatac2.py_merge_peaks(peaks, chrom_sizes, half_width)
+
+    # Ranking by any other column goes through the shared primitive: pool the
+    # groups, resolve overlaps once, then report which groups held each survivor.
+    pooled = pl.concat(
+        [
+            df.select(
+                pl.col("chrom"),
+                pl.col("start"),
+                pl.col("end"),
+                pl.col("peak"),
+                pl.col(rank_by),
+                pl.lit(group).alias("__group"),
+            )
+            for group, df in peaks.items()
+        ],
+        how="vertical",
+    )
+    kept = pooled[_snapatac2.nonoverlapping_peak_indices(pooled, half_width, rank_by)]
+    summits = np.asarray(kept["start"], dtype=np.int64) + np.asarray(
+        kept["peak"], dtype=np.int64
+    )
+    sizes = np.array([chrom_sizes[c] for c in kept["chrom"]], dtype=np.int64)
+    starts = np.clip(summits - half_width, 0, sizes)
+    ends = np.minimum(summits + half_width + 1, sizes)
+    names = np.asarray(kept["__group"], dtype=object)
+    return pl.DataFrame(
+        {
+            "Peaks": [
+                f"{c}:{s}-{e}" for c, s, e in zip(kept["chrom"], starts, ends)
+            ],
+            **{group: names == group for group in peaks},
+        }
+    )
 
 
 def _par_map(mapper, args, nprocs):

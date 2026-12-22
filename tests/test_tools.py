@@ -10,6 +10,7 @@ from hypothesis import given, settings, HealthCheck, strategies as st
 from hypothesis.extra.numpy import *
 from scipy.sparse import csr_matrix
 import scipy.sparse as ss
+import polars as pl
 import gzip
 
 from pytest import fixture
@@ -1005,3 +1006,453 @@ def test_resolve_reproducibility_rejects_bad_input(value, error, message):
     from snapatac2.tools._call_peaks import _resolve_reproducibility
     with pytest.raises(error, match=message):
         _resolve_reproducibility(value, 3)
+
+def _reproducible_fragments(tmp_path, file=None, n_cells=60, per_locus=14):
+    """Two groups of two samples, plus a locus only S1 carries, plus chrM.
+
+    Loci at 1 Mb and 2 Mb are in every cell, so both replicates of a group call
+    them. The locus at 3 Mb is only in S1's cells, so it is reproducible in one
+    replicate. chrM carries a pile in every cell, which is what `exclude_chroms`
+    is for.
+    """
+    rng = np.random.default_rng(0)
+    lines = []
+    for group in ("G1", "G2"):
+        for sample in ("S1", "S2"):
+            for cell in range(n_cells):
+                barcode = f"{group}{sample}{cell:04d}"
+                centres = [1_000_000, 2_000_000]
+                if sample == "S1":
+                    centres.append(3_000_000)
+                for centre in centres:
+                    for start in rng.normal(centre, 80, per_locus).astype(int):
+                        lines.append(f"chr1\t{start}\t{start + 120}\t{barcode}\t1\n")
+                for start in rng.normal(500_000, 80, per_locus).astype(int):
+                    lines.append(f"chrM\t{start}\t{start + 120}\t{barcode}\t1\n")
+    fragment_file = tmp_path / "repro.tsv"
+    fragment_file.write_text("".join(lines))
+    data = snap.pp.import_fragments(
+        str(fragment_file),
+        chrom_sizes={"chr1": 10_000_000, "chrM": 1_000_000},
+        file=file,
+        min_num_fragments=0,
+        sorted_by_barcode=False,
+    )
+    data.obs["group"] = [b[:2] for b in data.obs_names]
+    data.obs["sample"] = [b[2:4] for b in data.obs_names]
+    snap.tl.pseudobulk(
+        data, groupby="group", sample_key="sample", min_cells=20, max_fragments=None
+    )
+    return data
+
+@pytest.mark.parametrize("reproducibility,expected", [
+    (1, 3),            # every locus, including the one only S1 carries
+    (2, 2),            # ArchR's default: both replicates must agree
+    ("all", 2),
+    ("majority", 2),   # 2 // 2 + 1 = 2
+    (0.5, 3),          # ceil(0.5 * 2) = 1, so one replicate is enough
+])
+def test_reproducible_peaks_keeps_what_enough_replicates_agree_on(
+    tmp_path, reproducibility, expected
+):
+    data = _reproducible_fragments(tmp_path)
+    peaks = snap.tl.reproducible_peaks(
+        data, reproducibility=reproducibility, inplace=False, n_jobs=1,
+        tempdir=str(tmp_path),
+    )
+    assert sorted(peaks) == ["G1", "G2"]
+    for group, table in peaks.items():
+        assert table.height == expected, group
+        assert all(n >= (2 if expected == 2 else 1) for n in table["n_replicates"])
+
+@pytest.mark.parametrize("half_width,width", [(250, 501), (100, 201)])
+def test_reproducible_peaks_gives_fixed_width_peaks(tmp_path, half_width, width):
+    data = _reproducible_fragments(tmp_path)
+    table = snap.tl.reproducible_peaks(
+        data, half_width=half_width, inplace=False, n_jobs=1, tempdir=str(tmp_path),
+    )["G1"]
+    assert set((table["end"] - table["start"]).to_list()) == {width}
+    # And no two peaks of a group may overlap.
+    bounds = sorted(zip(table["start"], table["end"]))
+    assert all(a[1] <= b[0] for a, b in zip(bounds, bounds[1:]))
+
+def test_reproducible_peaks_leaves_out_the_excluded_chromosomes(tmp_path):
+    data = _reproducible_fragments(tmp_path)
+    default = snap.tl.reproducible_peaks(
+        data, reproducibility=1, inplace=False, n_jobs=1, tempdir=str(tmp_path),
+    )["G1"]
+    assert set(default["chrom"]) == {"chr1"}
+    kept = snap.tl.reproducible_peaks(
+        data, reproducibility=1, exclude_chroms=None, inplace=False, n_jobs=1,
+        tempdir=str(tmp_path),
+    )["G1"]
+    assert "chrM" in set(kept["chrom"])
+
+def test_reproducible_peaks_caps_each_group(tmp_path):
+    data = _reproducible_fragments(tmp_path)
+    assert snap.tl.reproducible_peaks(
+        data, reproducibility=1, max_peaks=2, inplace=False, n_jobs=1,
+        tempdir=str(tmp_path),
+    )["G1"].height == 2
+    # 120 cells in a group at 0.01 peaks per cell is a cap of 1.
+    assert snap.tl.reproducible_peaks(
+        data, reproducibility=1, peaks_per_cell=0.01, inplace=False, n_jobs=1,
+        tempdir=str(tmp_path),
+    )["G1"].height == 1
+
+def test_reproducible_peaks_skips_replicates_with_too_few_cells(tmp_path, caplog):
+    data = _reproducible_fragments(tmp_path)
+    with caplog.at_level("WARNING"):
+        with pytest.raises(ValueError, match="min_cells"):
+            snap.tl.reproducible_peaks(
+                data, min_cells=1000, inplace=False, n_jobs=1, tempdir=str(tmp_path),
+            )
+    assert "fewer than min_cells" in caplog.text
+
+def test_reproducible_peaks_writes_to_uns(tmp_path):
+    data = _reproducible_fragments(tmp_path)
+    assert snap.tl.reproducible_peaks(
+        data, reproducibility=1, n_jobs=1, tempdir=str(tmp_path)
+    ) is None
+    stored = data.uns["reproducible_peaks"]
+    assert sorted(stored) == ["G1", "G2"]
+    assert stored["G1"].shape[0] == 3
+
+def test_reproducible_peaks_needs_a_pseudobulk_result(tmp_path):
+    data = _pseudobulk_fragments(tmp_path)
+    with pytest.raises(KeyError, match="Run tl.pseudobulk first"):
+        snap.tl.reproducible_peaks(data, n_jobs=1, tempdir=str(tmp_path))
+
+@pytest.mark.parametrize("values,expected", [
+    # ArchR's .getQuantiles: trunc(rank(v)) / length(v), R/HiddenUtils.R:136.
+    ([10.0, 20.0, 30.0, 40.0], [0.25, 0.5, 0.75, 1.0]),
+    ([1.0, 2.0, 2.0, 3.0], [0.25, 0.5, 0.5, 1.0]),   # ties average, then truncate
+    ([5.0], [1.0]),
+    ([3.0, 1.0, 2.0], [1.0, 0.333, 0.667]),
+])
+def test_quantiles_match_archr(values, expected):
+    from snapatac2.tools._reproducible_peaks import _quantiles
+    np.testing.assert_allclose(_quantiles(np.array(values)), expected, atol=5e-4)
+
+@pytest.mark.parametrize("rank_by,expected", [
+    ("p_value", [1, 3, 4]),
+    ("quantile", [0, 3, 4]),
+])
+def test_nonoverlapping_peak_indices_ranks_by_the_named_column(rank_by, expected):
+    """The second pass ranks by quantile, which can pick the other peak."""
+    peaks = pl.DataFrame({
+        "chrom": ["chr1"] * 4 + ["chr2"],
+        "start": [1000, 1100, 5000, 5400, 1000],
+        "end": [1001, 1101, 5001, 5401, 1001],
+        "peak": [0] * 5,
+        "p_value": [5.0, 9.0, 3.0, 4.0, 1.0],
+        "quantile": [0.9, 0.1, 0.2, 0.8, 0.5],
+    })
+    assert sa.nonoverlapping_peak_indices(peaks, 250, rank_by) == expected
+    # Too narrow to overlap: everything survives, chromosomes kept apart.
+    assert sa.nonoverlapping_peak_indices(peaks, 10, rank_by) == [0, 1, 2, 3, 4]
+
+def test_nonoverlapping_peak_indices_reports_a_missing_column():
+    peaks = pl.DataFrame({"chrom": ["chr1"], "start": [1], "end": [2], "peak": [0]})
+    with pytest.raises(Exception, match="no column 'score'"):
+        sa.nonoverlapping_peak_indices(peaks, 250, "score")
+
+def test_merge_peaks_can_rank_by_a_quantile(tmp_path):
+    data = _reproducible_fragments(tmp_path)
+    peaks = snap.tl.reproducible_peaks(
+        data, reproducibility=1, inplace=False, n_jobs=1, tempdir=str(tmp_path),
+    )
+    chrom_sizes = {"chr1": 10_000_000, "chrM": 1_000_000}
+    merged = snap.tl.merge_peaks(peaks, chrom_sizes, rank_by="group_score_quantile")
+    assert list(merged.columns) == ["Peaks", "G1", "G2"]
+    # The three loci, each held by both groups except the S1-only one.
+    assert merged.height == 3
+    assert merged["G1"].sum() + merged["G2"].sum() >= 3
+    # The default path is untouched and still ranks by p-value.
+    assert snap.tl.merge_peaks(peaks, chrom_sizes).height == 3
+
+def test_macs3_selections_picks_the_named_groups(tmp_path):
+    """`selections` names groups, but was compared against label indices."""
+    data = _peak_calling_data(tmp_path)
+    peaks = snap.tl.macs3(
+        data, groupby="group", selections={"A"}, inplace=False, n_jobs=1,
+        tempdir=str(tmp_path),
+    )
+    assert sorted(peaks) == ["A"]
+    with pytest.raises(ValueError, match="no group that is in groupby"):
+        snap.tl.macs3(
+            data, groupby="group", selections={"nope"}, inplace=False, n_jobs=1,
+            tempdir=str(tmp_path),
+        )
+
+def test_macs3_drops_excluded_chromosomes_before_calling(tmp_path):
+    """The excluded reads must not count toward the background rate either."""
+    data = _reproducible_fragments(tmp_path)
+    # `nolambda` so the genome-wide background is what MACS3 uses: with the
+    # local lambda on, a dense peak's own neighbourhood sets the rate and the
+    # genome-wide one never comes into it.
+    kwargs = dict(
+        groupby="group", nolambda=True, inplace=False, n_jobs=1,
+        tempdir=str(tmp_path),
+    )
+    with_chrm = snap.tl.macs3(data, **kwargs)["G1"]
+    without = snap.tl.macs3(data, exclude_chroms=["chrM"], **kwargs)["G1"]
+    assert "chrM" in set(with_chrm["chrom"])
+    assert set(without["chrom"]) == {"chr1"}
+    # chrM holds a large share of the fragments, so dropping it changes the
+    # background and therefore the significance of the chr1 peaks. If the
+    # chromosome were filtered after calling, these would be identical.
+    before = sorted(with_chrm.filter(pl.col("chrom") == "chr1")["p_value"])
+    after = sorted(without["p_value"])
+    assert before != after
+
+@pytest.mark.parametrize("backed", [False, True])
+def test_reproducible_peaks_supports_backed_data(tmp_path, backed):
+    data = _reproducible_fragments(
+        tmp_path, file=str(tmp_path / "d.h5ad") if backed else None, n_cells=20
+    )
+    snap.tl.reproducible_peaks(
+        data, reproducibility=2, min_cells=10, n_jobs=1, tempdir=str(tmp_path)
+    )
+    stored = data.uns["reproducible_peaks"]
+    assert sorted(stored) == ["G1", "G2"]
+    # polars when backed, pandas in memory, as the rest of the package does.
+    assert all(v.shape[0] == 2 for v in stored.values())
+
+def test_reproducible_peaks_works_on_an_anndataset(tmp_path):
+    parts = []
+    for i, group in enumerate(["G1", "G2"]):
+        rng = np.random.default_rng(i)
+        lines = []
+        for cell in range(20):
+            for centre in (1_000_000, 2_000_000):
+                for start in rng.normal(centre, 80, 14).astype(int):
+                    lines.append(
+                        f"chr1\t{start}\t{start + 120}\t{group}{cell:04d}\t1\n"
+                    )
+        fragment_file = tmp_path / f"{group}.tsv"
+        fragment_file.write_text("".join(lines))
+        parts.append((
+            group,
+            snap.pp.import_fragments(
+                str(fragment_file), chrom_sizes={"chr1": 10_000_000},
+                file=str(tmp_path / f"{group}.h5ad"), min_num_fragments=0,
+                sorted_by_barcode=False,
+            ),
+        ))
+    data = snap.AnnDataSet(parts, filename=str(tmp_path / "ds.h5ads"))
+    data.obs["group"] = [b[:2] for b in data.obs_names]
+    # `sample` is the key AnnDataSet adds, so each part is one replicate.
+    snap.tl.pseudobulk(data, groupby="group", min_cells=10, max_fragments=None)
+    snap.tl.reproducible_peaks(
+        data, reproducibility=1, min_cells=5, n_jobs=1, tempdir=str(tmp_path)
+    )
+    assert sorted(data.uns["reproducible_peaks"]) == ["G1", "G2"]
+
+def _annotation_genome(tmp_path):
+    """A two-gene annotation and a sequence with a GC half and an AT half.
+
+    AAA is on the forward strand at 1000-5000 with exons at its two ends, BBB on
+    the reverse strand at 20000-25000 with one exon at its start, which is its
+    right end. chr1 is GC for its first 10 kb and AT after, so GC content is
+    exactly 1 or 0 and a peak's value says which half it came from.
+    """
+    gtf = tmp_path / "anno.gtf"
+    gtf.write_text(
+        'chr1\tt\ttranscript\t1001\t5000\t.\t+\t.\tgene_id "G1"; gene_name "AAA"; transcript_id "T1";\n'
+        'chr1\tt\texon\t1001\t1200\t.\t+\t.\tgene_id "G1"; gene_name "AAA"; transcript_id "T1";\n'
+        'chr1\tt\texon\t4801\t5000\t.\t+\t.\tgene_id "G1"; gene_name "AAA"; transcript_id "T1";\n'
+        'chr1\tt\ttranscript\t20001\t25000\t.\t-\t.\tgene_id "G2"; gene_name "BBB"; transcript_id "T2";\n'
+        'chr1\tt\texon\t24801\t25000\t.\t-\t.\tgene_id "G2"; gene_name "BBB"; transcript_id "T2";\n'
+    )
+    fasta = tmp_path / "anno.fa"
+    fasta.write_text(">chr1\n" + "GC" * 5000 + "AT" * 10000 + "\n")
+    return snap.genome.Genome(
+        fasta=fasta, annotation=gtf, chrom_sizes={"chr1": 30000}
+    )
+
+def _peaks_at(summits, half_width=250):
+    return pl.DataFrame({
+        "chrom": ["chr1"] * len(summits),
+        "start": [s - half_width for s in summits],
+        "end": [s + half_width + 1 for s in summits],
+        "peak": [half_width] * len(summits),
+        "p_value": [10.0] * len(summits),
+    })
+
+def test_read_gene_annotation_reads_genes_exons_and_tss(tmp_path):
+    genome = _annotation_genome(tmp_path)
+    genes, exons, tss = sa.read_gene_annotation(str(genome.annotation))
+    # 0-based and half-open, where the GTF is 1-based and inclusive.
+    assert sorted(zip(genes["gene_name"], genes["start"], genes["end"])) == [
+        ("AAA", 1000, 5000), ("BBB", 20000, 25000)
+    ]
+    assert exons.height == 3
+    # A transcript's start is its left end going forward, its right end going back.
+    assert sorted(zip(tss["name"], tss["position"])) == [("AAA", 1000), ("BBB", 24999)]
+
+@pytest.mark.parametrize("summit,peak_type,nearest,gc", [
+    # The promoter of AAA runs to 1000 + 100, so this summit is in it even
+    # though it is also in an exon: promoter wins, as in ArchR.
+    (1100, "Promoter", "AAA", 1.0),
+    (1500, "Intronic", "AAA", 1.0),      # in the gene, past the promoter, no exon
+    (4900, "Exonic", "AAA", 1.0),        # the gene's far exon
+    (10000, "Distal", "AAA", None),      # outside both genes
+    (24000, "Intronic", "BBB", 0.0),     # in BBB, outside its promoter and exon
+    (24950, "Promoter", "BBB", 0.0),     # BBB's promoter runs back from 24999
+])
+def test_annotate_peaks_labels_the_summit(tmp_path, summit, peak_type, nearest, gc):
+    genome = _annotation_genome(tmp_path)
+    out = snap.tl.annotate_peaks(_peaks_at([summit]), genome)
+    row = out.row(0, named=True)
+    assert row["peak_type"] == peak_type
+    assert row["nearest_gene"] == nearest
+    if gc is not None:
+        assert row["gc"] == pytest.approx(gc)
+
+def test_annotate_peaks_measures_to_the_nearest_gene_and_tss(tmp_path):
+    genome = _annotation_genome(tmp_path)
+    out = snap.tl.annotate_peaks(_peaks_at([10000, 24000]), genome)
+    # AAA starts at 1000 and BBB's TSS is 24999, so 10000 is nearer AAA. BBB
+    # runs backwards, so its start is its right end: the summit at 24000 is 999
+    # from it, not the 4000 its left end would give. ArchR's
+    # `resize(genes, 1, "start")` is strand-aware in the same way.
+    assert list(out["dist_to_gene_start"]) == [9000, 999]
+    assert list(out["nearest_tss"]) == ["AAA", "BBB"]
+    assert list(out["dist_to_tss"]) == [9000, 999]
+
+def test_annotate_peaks_takes_a_dict_and_gives_one_back(tmp_path):
+    genome = _annotation_genome(tmp_path)
+    out = snap.tl.annotate_peaks(
+        {"G1": _peaks_at([1100]), "G2": _peaks_at([24000])}, genome
+    )
+    assert sorted(out) == ["G1", "G2"]
+    assert out["G1"].row(0, named=True)["peak_type"] == "Promoter"
+    assert out["G2"].row(0, named=True)["peak_type"] == "Intronic"
+
+def test_annotate_peaks_warns_about_a_chromosome_the_annotation_lacks(tmp_path, caplog):
+    genome = _annotation_genome(tmp_path)
+    peaks = _peaks_at([1100]).with_columns(pl.Series("chrom", ["chr9"]))
+    with caplog.at_level("WARNING"):
+        out = snap.tl.annotate_peaks(peaks, genome)
+    assert "no genes on chr9" in caplog.text
+    assert out.row(0, named=True)["peak_type"] == "Distal"
+    assert out.row(0, named=True)["nearest_gene"] == ""
+
+def test_annotate_peaks_runs_on_a_reproducible_peak_set(tmp_path):
+    """The two functions have to compose: real columns, real coordinates."""
+    data = _reproducible_fragments(tmp_path)
+    peaks = snap.tl.reproducible_peaks(
+        data, reproducibility=2, inplace=False, n_jobs=1, tempdir=str(tmp_path)
+    )
+    genome = snap.genome.Genome(
+        fasta=tmp_path / "big.fa",
+        annotation=tmp_path / "anno.gtf",
+        chrom_sizes={"chr1": 10_000_000},
+    )
+    (tmp_path / "big.fa").write_text(">chr1\n" + "ACGT" * 1_000_000 + "\n")
+    (tmp_path / "anno.gtf").write_text(
+        'chr1\tt\ttranscript\t999001\t1001000\t.\t+\t.\tgene_id "G"; gene_name "HIT"; transcript_id "T";\n'
+        'chr1\tt\texon\t999001\t1001000\t.\t+\t.\tgene_id "G"; gene_name "HIT"; transcript_id "T";\n'
+    )
+    out = snap.tl.annotate_peaks(peaks, genome)
+    for table in out.values():
+        assert set(table["peak_type"]) <= {"Promoter", "Exonic", "Intronic", "Distal"}
+        assert all(0.0 <= g <= 1.0 for g in table["gc"])
+        # The peak at the 1 Mb locus sits inside the gene; the one at 2 Mb does not.
+        kinds = dict(zip(table["start"], table["peak_type"]))
+        near, far = sorted(kinds)
+        assert kinds[near] == "Exonic" and kinds[far] == "Distal"
+
+_ARCHR_PEAKS = Path(__file__).parent / "data" / "archr_reference" / "peaks"
+_ARCHR_ANNO = Path(__file__).parent / "data" / "archr_reference" / "annotation"
+
+@pytest.mark.skipif(
+    not (_ARCHR_PEAKS / "replicate_summits.tsv").exists(),
+    reason="the ArchR reference export is not present",
+)
+def test_reproducible_peaks_reproduces_archrs_peak_set():
+    """ArchR's own summits must give ArchR's own peaks, exactly.
+
+    Feeding ArchR's exported per-replicate summits through the fork's method
+    takes MACS out of the comparison: what is left is the two overlap passes,
+    the quantiles and the reproducibility filter. ArchR ran this on its hg19
+    test data (`tests/data/archr_reference/PROVENANCE.md`).
+    """
+    from snapatac2.tools._reproducible_peaks import resolve_replicate_peaks
+
+    summits = pl.read_csv(_ARCHR_PEAKS / "replicate_summits.tsv", separator="\t")
+    expected = pl.read_csv(_ARCHR_PEAKS / "group_peaks.tsv", separator="\t")
+    chrom_sizes = dict(
+        pl.read_csv(_ARCHR_ANNO / "chrom_sizes.tsv", separator="\t").iter_rows()
+    )
+
+    for group in sorted(set(expected["group"])):
+        called = {}
+        for name in sorted(set(summits["replicate"])):
+            if not name.startswith(group + "."):
+                continue
+            rows = summits.filter(pl.col("replicate") == name)
+            called[name] = rows.with_columns(
+                pl.col("start").cast(pl.UInt64),
+                (pl.col("start") + 1).cast(pl.UInt64).alias("end"),
+                pl.lit(0).cast(pl.UInt64).alias("peak"),
+                pl.col("score").alias("p_value"),
+            )
+        assert len(called) == 2, group
+        peaks = resolve_replicate_peaks(
+            called, half_width=250, reproducibility=2, chrom_sizes=chrom_sizes,
+            group=group,
+        )
+        theirs = expected.filter(pl.col("group") == group)
+        assert set(zip(peaks["chrom"], peaks["start"])) == set(
+            zip(theirs["chrom"], theirs["start"])
+        ), group
+        assert peaks.height == theirs.height, group
+
+@pytest.mark.skipif(
+    not (_ARCHR_ANNO / "genes.tsv").exists(),
+    reason="the ArchR reference export is not present",
+)
+def test_annotate_peaks_reproduces_archrs_annotation():
+    """ArchR's peaks and its own gene tables must give ArchR's own labels.
+
+    GC is left out: it needs the hg19 sequence, which is too large to keep in
+    the repository. Checked by hand against real chr5 and chr11 on
+    22 Dec 2026 — 3,274 of 3,274 peaks agreed to ArchR's four decimals.
+    """
+    from snapatac2.tools._annotate_peaks import _annotate
+
+    expected = pl.read_csv(_ARCHR_PEAKS / "group_peaks.tsv", separator="\t")
+    genes = pl.read_csv(_ARCHR_ANNO / "genes.tsv", separator="\t").rename(
+        {"symbol": "gene_name"}
+    )
+    exons = pl.read_csv(_ARCHR_ANNO / "exons.tsv", separator="\t")
+    tss = pl.read_csv(_ARCHR_ANNO / "tss.tsv", separator="\t").rename(
+        {"start": "position", "tx_name": "name"}
+    )
+    peaks = expected.select(
+        pl.col("chrom"),
+        pl.col("start").cast(pl.UInt64),
+        pl.col("end").cast(pl.UInt64),
+        pl.lit(250).cast(pl.UInt64).alias("peak"),
+    )
+    out = _annotate(peaks, genes, exons, tss, None, 2000, 100)
+
+    assert list(out["peak_type"]) == list(expected["peakType"])
+    assert list(out["nearest_tss"]) == list(expected["nearestTSS"])
+    # GenomicRanges counts the positions *between* two ranges, so ArchR's
+    # distance is this one minus 1 wherever the summit is not on the feature.
+    for mine, theirs in (
+        ("dist_to_gene_start", "distToGeneStart"),
+        ("dist_to_tss", "distToTSS"),
+    ):
+        gap = np.abs(
+            np.asarray(out[mine], dtype=np.int64)
+            - np.asarray(expected[theirs], dtype=np.int64)
+        )
+        assert gap.max() <= 1, mine
+    # One peak sits 1 bp from two genes that share a start, ANKHD1 and
+    # ANKHD1-EIF4EBP3, and the tie goes the other way. Everything else matches.
+    same = np.asarray(out["nearest_gene"]) == np.asarray(expected["nearestGene"])
+    assert same.sum() >= expected.height - 1

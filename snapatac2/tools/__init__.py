@@ -3,6 +3,8 @@ from ._embedding import *
 from ._clustering import leiden, leiden_sweep, kmeans, dbscan, hdbscan
 from ._smooth import smooth
 from ._pseudobulk import pseudobulk
+from ._annotate_peaks import annotate_peaks
+from ._reproducible_peaks import reproducible_peaks
 from ._call_peaks import macs3, merge_peaks
 from ._diff import marker_regions, diff_test
 from ._network import *

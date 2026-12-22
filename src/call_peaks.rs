@@ -22,7 +22,7 @@ use bed_utils::bed::{
     map::{GIntervalIndexSet, GIntervalMap},
     BEDLike, GenomicRange,
 };
-use polars::prelude::DataFrame;
+use polars::prelude::{DataFrame, DataType};
 use pyo3::{prelude::*, pybacked::PyBackedStr};
 use pyo3_polars::PyDataFrame;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -147,6 +147,106 @@ pub fn find_reproducible_peaks<'py>(
         let mut df = broad_peak_to_dataframe(kept.into_iter().map(|(x, _)| x))?;
         df.with_column(Column::new("n_replicates".into(), counts))?;
         Ok(PyDataFrame(df))
+    }
+}
+
+/// Keep the best of any overlapping set of peaks, ranked by `rank_by`.
+///
+/// Each summit is extended by `half_width` on both sides, giving peaks of
+/// `2 * half_width + 1` bp, then the best-ranked peak is kept, everything
+/// overlapping it is dropped, and the same is done to what remains. This is
+/// ArchR's `nonOverlappingGR` (`R/GRangesUtils.R`, line 98).
+///
+/// `rank_by` names the column to rank by. `p_value` is `-log10(p)`, so higher
+/// is better, and reproduces what `merge_peaks` does. A quantile column
+/// reproduces ArchR's second pass, which ranks the peaks of different
+/// replicates against each other by their within-replicate quantile rather than
+/// by raw significance, so that a deeply sequenced replicate does not win every
+/// contest.
+///
+/// Returns the row indices that survive, so the caller keeps every column of
+/// its own table. Extending is symmetric about the summit and therefore
+/// idempotent: a table that has already been extended can be passed again.
+#[pyfunction]
+#[pyo3(signature = (peaks, half_width=250, rank_by="p_value"))]
+pub fn nonoverlapping_peak_indices(peaks: PyDataFrame, half_width: u64, rank_by: &str) -> Result<Vec<u64>> {
+    let df: DataFrame = peaks.into();
+    let chroms = df.column("chrom")?.str()?;
+    // Cast rather than demand u64, so a table built by hand works too.
+    let starts = df.column("start")?.cast(&DataType::UInt64)?;
+    let starts = starts.u64()?;
+    let summits = df.column("peak")?.cast(&DataType::UInt64)?;
+    let summits = summits.u64()?;
+    let ranks = df
+        .column(rank_by)
+        .with_context(|| {
+            format!(
+                "peak table has no column '{}'; it has {:?}",
+                rank_by,
+                df.get_column_names()
+            )
+        })?
+        .cast(&DataType::Float64)
+        .with_context(|| format!("column '{}' is not numeric", rank_by))?;
+    let ranks = ranks.f64()?;
+
+    // (row, chrom, start, end, rank). Ranked in memory: this is one group's
+    // peaks, already a materialized table, so there is nothing to stream.
+    let mut items: Vec<(u64, &str, u64, u64, f64)> = Vec::with_capacity(df.height());
+    for i in 0..df.height() {
+        let summit = starts.get(i).context("start is null")? + summits.get(i).context("peak is null")?;
+        items.push((
+            i as u64,
+            chroms.get(i).context("chrom is null")?,
+            summit.saturating_sub(half_width),
+            summit + half_width + 1,
+            // A null rank loses every contest rather than aborting the call.
+            ranks.get(i).unwrap_or(f64::NEG_INFINITY),
+        ));
+    }
+    items.sort_unstable_by(|a, b| a.1.cmp(b.1).then(a.2.cmp(&b.2)).then(a.0.cmp(&b.0)));
+
+    let mut kept = Vec::new();
+    let mut cluster: Vec<(u64, u64, u64, f64)> = Vec::new();
+    let mut cluster_chrom = "";
+    let mut cluster_end = 0;
+    for (row, chrom, start, end, rank) in items {
+        // A new cluster starts where nothing can reach: the peaks are sorted by
+        // start, so an interval beginning at or after every end seen so far
+        // cannot overlap any of them.
+        if chrom != cluster_chrom || start >= cluster_end {
+            resolve_cluster(&mut cluster, &mut kept);
+            cluster_chrom = chrom;
+            cluster_end = end;
+        } else {
+            cluster_end = cluster_end.max(end);
+        }
+        cluster.push((row, start, end, rank));
+    }
+    resolve_cluster(&mut cluster, &mut kept);
+    kept.sort_unstable();
+    Ok(kept)
+}
+
+/// Greedily keep the best of one overlapping cluster, then its survivors.
+///
+/// Ties go to the earlier row, as ArchR's `order(..., decreasing = TRUE)` keeps
+/// the input order within ties.
+fn resolve_cluster(cluster: &mut Vec<(u64, u64, u64, f64)>, kept: &mut Vec<u64>) {
+    while !cluster.is_empty() {
+        let best = cluster
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                a.3.partial_cmp(&b.3)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(b.0.cmp(&a.0))
+            })
+            .map(|(i, _)| i)
+            .unwrap();
+        let (row, start, end, _) = cluster.swap_remove(best);
+        kept.push(row);
+        cluster.retain(|(_, s, e, _)| *e <= start || *s >= end);
     }
 }
 
@@ -458,7 +558,7 @@ pub fn create_fwtrack_obj<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (anndata, dir, group_by, replicates=None, max_frag_size=None, selections=None))]
+#[pyo3(signature = (anndata, dir, group_by, replicates=None, max_frag_size=None, selections=None, exclude_chroms=None))]
 pub fn export_tags(
     anndata: AnnDataLike,
     dir: PathBuf,
@@ -466,6 +566,7 @@ pub fn export_tags(
     replicates: Option<Vec<PyBackedStr>>,
     max_frag_size: Option<u64>,
     selections: Option<HashSet<String>>,
+    exclude_chroms: Option<HashSet<String>>,
 ) -> Result<HashMap<String, Vec<PathBuf>>> {
     macro_rules! run {
         ($data:expr) => {
@@ -476,6 +577,7 @@ pub fn export_tags(
                 replicates.as_ref(),
                 max_frag_size,
                 selections,
+                exclude_chroms.as_ref(),
             )
         };
     }
@@ -490,6 +592,7 @@ fn _export_tags<D: SnapData, P: AsRef<std::path::Path>>(
     replicates: Option<&Vec<PyBackedStr>>,
     max_frag_size: Option<u64>,
     selections: Option<HashSet<String>>,
+    exclude_chroms: Option<&HashSet<String>>,
 ) -> Result<HashMap<String, Vec<PathBuf>>> {
     // Get keys
     ensure!(data.n_obs()? == group_by.len(), "lengths differ");
@@ -538,7 +641,16 @@ fn _export_tags<D: SnapData, P: AsRef<std::path::Path>>(
             vals?.into_par_iter().for_each(|(i, beds)| {
                 if let Some((_, fl)) = files.get(&i) {
                     let mut fl = fl.lock().unwrap();
-                    beds.into_iter().for_each(|bed| fl.add(bed.1).unwrap());
+                    // ArchR leaves chrM and chrY out when it writes the
+                    // insertions, not after calling, so the excluded reads do
+                    // not count toward the background rate either
+                    // (`R/ReproduciblePeakSet.R`, line 744).
+                    beds.into_iter()
+                        .filter(|bed| {
+                            exclude_chroms
+                                .map_or(true, |ex| !ex.contains(bed.1.chrom()))
+                        })
+                        .for_each(|bed| fl.add(bed.1).unwrap());
                 }
             });
             anyhow::Ok(())
