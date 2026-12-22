@@ -1,10 +1,8 @@
+use anyhow::{Context, Result};
 use numpy::{PyArray2, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::{prelude::*, pybacked::PyBackedStr};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use statrs::distribution::{Binomial, DiscreteCDF};
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
 
 use snapatac2_core::motif;
 
@@ -485,7 +483,13 @@ impl PyDNAMotifTest {
         let log_fc = ((occurrence as f64 / n as f64) / p).log2();
         let bion = Binomial::new(p, n).unwrap();
         let pval = if log_fc >= 0.0 {
-            bion.sf(occurrence)
+            // P(X >= occurrence). `sf(x)` is P(X > x), so it is asked about one
+            // fewer; seeing at least nothing has probability 1.
+            if occurrence == 0 {
+                1.0
+            } else {
+                bion.sf(occurrence - 1)
+            }
         } else {
             bion.cdf(occurrence)
         };
@@ -521,16 +525,12 @@ impl PyDNAMotifTest {
 /// >>> scanner = motifs[0].with_nucl_prob()
 /// >>> scanner.exist("ACGTACGT", pvalue=1e-5)
 #[pyfunction]
-pub(crate) fn read_motifs(filename: &str) -> Vec<PyDNAMotif> {
-    let path = Path::new(filename);
-    let mut file = match File::open(&path) {
-        Err(why) => panic!("couldn't open file: {}", why),
-        Ok(file) => file,
-    };
-    let mut s = String::new();
-    file.read_to_string(&mut s).unwrap();
-    motif::parse_meme(&s)
+pub(crate) fn read_motifs(filename: &str) -> Result<Vec<PyDNAMotif>> {
+    let content = std::fs::read_to_string(filename)
+        .with_context(|| format!("could not read motif file: {}", filename))?;
+    Ok(motif::parse_meme(&content)
+        .with_context(|| format!("could not parse motif file: {}", filename))?
         .into_iter()
-        .map(|x| PyDNAMotif(x))
-        .collect()
+        .map(PyDNAMotif)
+        .collect())
 }

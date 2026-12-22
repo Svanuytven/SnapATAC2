@@ -180,28 +180,36 @@ def macs3(
         def _call_peaks(tags):
             import tempfile
 
+            # `tmpdirname` is deleted when this function returns, so the global
+            # default has to be put back: with n_jobs=1 this runs in the caller's
+            # process, where everything that asks for a temporary file afterwards
+            # would otherwise fail with FileNotFoundError.
+            original_tempdir = tempfile.tempdir
             tempfile.tempdir = tmpdirname  # Overwrite the default tempdir in MACS3
-            merged, reps = _snapatac2.create_fwtrack_obj(tags)
-            options.log_qvalue = log(qvalue, 10) * -1
-            logging.getLogger().setLevel(
-                logging.CRITICAL + 1
-            )  # temporarily disable logging
-            peakdetect = PeakDetect(treat=merged, opt=options)
-            peakdetect.call_peaks()
-            peakdetect.peaks.filter_fc(fc_low=options.fecutoff)
-            merged = peakdetect.peaks
-
-            others = []
-            if replicate_qvalue is not None:
-                options.log_qvalue = log(replicate_qvalue, 10) * -1
-            for x in reps:
-                peakdetect = PeakDetect(treat=x, opt=options)
+            try:
+                merged, reps = _snapatac2.create_fwtrack_obj(tags)
+                options.log_qvalue = log(qvalue, 10) * -1
+                logging.getLogger().setLevel(
+                    logging.CRITICAL + 1
+                )  # temporarily disable logging
+                peakdetect = PeakDetect(treat=merged, opt=options)
                 peakdetect.call_peaks()
                 peakdetect.peaks.filter_fc(fc_low=options.fecutoff)
-                others.append(peakdetect.peaks)
+                merged = peakdetect.peaks
 
-            logging.getLogger().setLevel(logging.INFO)  # enable logging
-            return _snapatac2.find_reproducible_peaks(merged, others, blacklist)
+                others = []
+                if replicate_qvalue is not None:
+                    options.log_qvalue = log(replicate_qvalue, 10) * -1
+                for x in reps:
+                    peakdetect = PeakDetect(treat=x, opt=options)
+                    peakdetect.call_peaks()
+                    peakdetect.peaks.filter_fc(fc_low=options.fecutoff)
+                    others.append(peakdetect.peaks)
+
+                logging.getLogger().setLevel(logging.INFO)  # enable logging
+                return _snapatac2.find_reproducible_peaks(merged, others, blacklist)
+            finally:
+                tempfile.tempdir = original_tempdir
 
         logging.info("Calling peaks...")
         if n_jobs == 1:
