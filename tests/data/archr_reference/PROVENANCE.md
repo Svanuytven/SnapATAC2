@@ -1,0 +1,64 @@
+# Provenance of these reference values
+
+Produced by `scripts/archr_reference/01_pseudobulk_rules.R` and
+`02_archr_reference.R`, checked by `03_check_reference.py`. `metadata.tsv`,
+`manifest.tsv` and `session_info.txt` hold the full settings, file checksums and
+package versions; this file records only what a reader cannot see there.
+
+| | |
+|---|---|
+| Run | 22 December 2026, in a Linux container, 4 cores |
+| ArchR | 1.0.3, installed from `Svanuytven/ArchR` commit `6feec354` |
+| R | 4.5.3, packages from conda-forge and bioconda |
+| MACS | MACS3 3.0.5, the same build SnapATAC2 itself calls (`.venv/bin/macs3`) |
+| Fragments | ArchR's `inst/testdata/PBSmall.tsv.gz`, md5 `e8cc59dcb92c079dbfd9774447eb2065` |
+| Checks | `02` reported no problems; `03` passed 25 of 25 (`check_report.txt`) |
+
+## The hg19 sequence: read this before trusting anything sequence-dependent
+
+`metadata.tsv` reports the genome as `BSgenome.Hsapiens.UCSC.hg19 1.4.3.9000`.
+That is **not** Bioconductor's package. bioconductor.org, bioarchive and the
+Galaxy depot are all unreachable from the container that produced this export,
+so the package was built locally with `BSgenomeForge::forgeBSgenomeDataPkg()`
+from sequence fetched from an allowed host. The `.9000` suffix marks it; the
+real Bioconductor release is 1.4.3 exactly.
+
+What went into it:
+
+- `chr5.fna.gz` and `chr11.fna.gz` from
+  `ftp.ncbi.nlm.nih.gov/genomes/all/GCF/000/001/405/GCF_000001405.13_GRCh37/GCF_000001405.13_GRCh37_assembly_structure/Primary_Assembly/assembled_chromosomes/FASTA/`,
+  that is `NC_000005.9` and `NC_000011.9`, the GRCh37 primary reference assembly.
+- Downloads verified against NCBI's own `md5checksums.txt`:
+  `30fe9e241d01427b0a585553caa865b1` (chr5) and
+  `7c875132a473e84dbece09352e3ef701` (chr11).
+- FASTA headers renamed to `chr5` and `chr11`, sequence uppercased, nothing else
+  changed.
+- Lengths 180,915,260 and 135,006,516 bp, equal to ArchR's own `hg19test2`
+  `chromSizes` and to UCSC hg19.
+
+So the **sequence is genuine hg19** for the two chromosomes PBSmall uses: UCSC
+hg19 takes its primary chromosomes from GRCh37 unchanged (only chrM differs, and
+chrM is excluded here). The package holds those two chromosomes and no others,
+which is all ArchR's `hg19test2` annotation declares.
+
+Two consequences:
+
+1. Anything sequence-dependent here (GC in `peaks/peak_set.tsv`,
+   `motifs/`, `chromvar/background_peaks.tsv`, `chromvar/`, enrichment) rests on
+   real hg19 sequence, unlike the earlier trial run described in
+   `scripts/archr_reference/README.md`, which used random sequence.
+2. It has not been compared base for base against Bioconductor's package. If you
+   want that guarantee, re-run `02` on a machine that can install
+   `BSgenome.Hsapiens.UCSC.hg19` from Bioconductor and diff `manifest.tsv`
+   against this one. The sequence-independent files (pseudobulk, peaks, the peak
+   matrix, markers, tracks) should be identical; the rest should be too, if the
+   claim above holds.
+
+## Numbers worth knowing
+
+- 127 cells pass QC: B 45, M 33, T 49.
+- 6 pseudobulk replicates; 1,744 peaks in the union set.
+- The relaxed enrichment cutoff selects B 73, M 82, T 88 marker peaks.
+- Scan background base frequencies A/C/G/T = 0.206874, 0.292904, 0.294844,
+  0.205378. Real sequence; a run on random sequence gives about 0.25 each, so
+  this is a quick way to tell the two apart.

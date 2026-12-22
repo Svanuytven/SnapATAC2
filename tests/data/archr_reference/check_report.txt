@@ -1,0 +1,27 @@
+PASS  cells: one row per cell passing ArchR QC                                                      127 cells
+PASS  peaks: names are chrom:start-end of the same row                                              
+PASS  peaks: all 501 bp                                                                             
+PASS  pseudobulk: cells per replicate match replicates.tsv                                          
+PASS  pseudobulk: insertions per replicate match replicates.tsv                                     
+PASS  pseudobulk: insertions equal both fragment ends (start, end - 1) recomputed from fragments    6 replicates
+PASS  peak matrix: cells x peaks in peak_set order                                                  (127, 1744)
+PASS  peak matrix: equals insertions in [start, end) per cell, capped at 4                          0 differing counts
+PASS  markers: one row per peak for every test and group                                            9 test x group combinations
+PASS  markers: foreground cells belong to the group, background cells do not                        
+PASS  markers: background cells are unique within each group                                        
+PASS  markers: t-test Variance equals VarianceBGD, ArchR's known defect (var1 = v2)                 
+PASS  motifs: PWM probabilities sum to 1 per position                                               largest deviation 4.19e-07
+PASS  motifs: match matrix equals peaks overlapping a position (first 25 motifs)                    
+PASS  enrichment: ArchR's p-values follow from its own frequencies                                  
+PASS  enrichment: ArchR's mlog10Padj = mlog10p - log10(9), its known defect                         
+PASS  enrichment: padj_bh is Benjamini-Hochberg over motifs                                         
+PASS  enrichment: *_aligned columns recomputed from matches, peak sets and background peaks         
+PASS  enrichment: ArchR's background frequencies reproduced, bgdPeaks with its misaligned indexing  motifs where ArchR's bgdPeaks background equals the aligned one: B 4/870, M 4/870, T 8/870
+PASS  chromVAR: 50 background peaks per peak, valid 0-based rows                                    
+PASS  chromVAR: ArchR deviations equal the chromVAR package's where both report a value             max difference 1.0e-14; 50 cell-motif values NA in chromVAR only
+PASS  chromVAR: ArchR z equal the chromVAR package's where both report a value                      max difference 2.1e-14; 50 cell-motif values NA in chromVAR only
+PASS  tracks: bin values recomputed from fragments                                                  2 regions
+PASS  tracks: ArchR's plotted values = cells_start_only x scale                                     70 tiles
+PASS  pseudobulk rules: 14 scenarios exported                                                       
+
+25 of 25 checks passed

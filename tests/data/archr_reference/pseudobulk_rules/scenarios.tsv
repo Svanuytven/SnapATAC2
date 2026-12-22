@@ -1,0 +1,15 @@
+scenario	description	cells_per_sample	n_cells	min_cells	max_cells	min_replicates	max_replicates	sample_ratio	use_labels	n_replicates	seed
+all_samples_pass	Every sample has more than minCells: each sample is one replicate.	S1:100;S2:120;S3:90	310	40	500	2	5	0.8	TRUE	3	1
+pass_plus_other	Two samples pass; the small ones together reach minCells and form 'Other'.	S1:100;S2:100;S3:25;S4:20	245	40	500	2	5	0.8	TRUE	3	1
+pass_leftover_too_small	Two samples pass; the 30 leftover cells are below minCells and are not used.	S1:100;S2:100;S3:30	230	40	500	2	5	0.8	TRUE	2	1
+two_samples_at_min_cells	Samples with exactly minCells count as passing (>=) but are not kept as their own replicate (>): S2 and S3 are merged into 'Other'.	S1:100;S2:40;S3:40	180	40	500	2	5	0.8	TRUE	2	1
+merge_small_samples	No sample passes, but together they make 2 replicates: cells are shuffled and split.	S1:30;S2:30;S3:30	90	40	500	2	5	0.8	TRUE	2	1
+one_pass_plus_merge	One sample passes; the small samples merge into the one missing replicate.	S1:100;S2:30;S3:25	155	40	500	2	5	0.8	TRUE	2	1
+borrow_from_passing	One sample passes and the rest cannot fill a replicate: cells are moved from S1.	S1:100;S2:20	120	40	500	2	5	0.8	TRUE	2	1
+single_sample_large	One sample with enough cells: it is split into two replicates (260 and 40).	S1:300	300	40	500	2	5	0.8	TRUE	2	1
+few_cells_resample	Fewer than minCells x minReplicates cells: overlapping replicates of minCells cells, drawn without replacement.	S1:60	60	40	500	2	5	0.8	TRUE	2	1
+very_few_cells_with_replacement	Fewer than minCells / sampleRatio cells: replicates drawn with replacement.	S1:45	45	40	500	2	5	0.8	TRUE	2	1
+max_cells	Both samples pass and are downsampled to maxCells.	S1:800;S2:600	1400	40	500	2	5	0.8	TRUE	2	1
+max_replicates	Seven samples pass; only maxReplicates are kept.	S1:60;S2:60;S3:60;S4:60;S5:60;S6:60;S7:60	420	40	500	2	5	0.8	TRUE	5	1
+min_replicates_3	minReplicates = 3 with two passing samples: the third replicate borrows cells.	S1:100;S2:100	200	40	500	3	5	0.8	TRUE	3	1
+no_labels	useLabels = FALSE: sample labels are ignored and overlapping replicates of minCells cells are drawn, however many cells there are.	S1:300	300	40	500	2	5	0.8	FALSE	2	1
