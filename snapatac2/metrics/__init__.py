@@ -23,6 +23,12 @@ def tsse(
     writes cell-level scores to `adata.obs["tsse"]` and library-level summaries
     to `adata.uns`.
 
+    It also writes `adata.obs["n_tss_insertions"]`, each cell's number of Tn5
+    insertions within 50 bp of a TSS, counted once for each TSS they are that
+    close to. This is ArchR's `ReadsInTSS`, and
+    :func:`~snapatac2.pl.browser_tracks` divides by its group total when
+    `normalize="tss"`.
+
     Anti-Patterns
     -------------
     - Do NOT call this function on an AnnData object that lacks imported
@@ -51,8 +57,9 @@ def tsse(
     Returns
     -------
     dict[str, object] or list[dict[str, object]] or None
-        If `inplace=True`, returns None after storing `tsse` in `adata.obs` and
-        `library_tsse`, `frac_overlap_TSS`, and `TSS_profile` in `adata.uns`. If
+        If `inplace=True`, returns None after storing `tsse` and
+        `n_tss_insertions` in `adata.obs` and `library_tsse`,
+        `frac_overlap_TSS`, and `TSS_profile` in `adata.uns`. If
         `inplace=False`, returns the same values in a dictionary, or a list of
         dictionaries when `adata` is a list.
 
@@ -80,9 +87,11 @@ def tsse(
     else:
         result = internal.tss_enrichment(adata, gene_anno, exclude_chroms)
         result['tsse'] = np.array(result['tsse'])
+        result['n_tss_insertions'] = np.array(result['n_tss_insertions'], dtype=np.int64)
         result['TSS_profile'] = np.array(result['TSS_profile'])
         if inplace:
             adata.obs["tsse"] = result['tsse']
+            adata.obs["n_tss_insertions"] = result['n_tss_insertions']
             adata.uns['library_tsse'] = result['library_tsse']
             adata.uns['frac_overlap_TSS'] = result['frac_overlap_TSS']
             adata.uns['TSS_profile'] = result['TSS_profile']

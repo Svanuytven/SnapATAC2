@@ -10,11 +10,12 @@ from snapatac2.tools._misc import aggregate_X
 from snapatac2._utils import find_elbow, is_anndata
 from ._base import render_plot, heatmap, kde2d, scatter, scatter3d
 from ._network import network_scores, network_edge_stat
+from ._browser import browser_tracks
 import snapatac2._snapatac2 as internal
 
 __all__ = [
     'tsse', 'frag_size_distr', 'umap', 'network_scores', 'spectral_eigenvalues',
-    'regions', 'motif_enrichment', 'coverage'
+    'regions', 'motif_enrichment', 'coverage', 'browser_tracks'
 ]
 
 def valid_cells(

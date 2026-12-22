@@ -11,6 +11,7 @@ Plotting: `pl`
     pl.motif_enrichment
     pl.regions
     pl.coverage
+    pl.browser_tracks
     pl.spectral_eigenvalues
     pl.network_edge_stat
     pl.render_plot

@@ -99,7 +99,14 @@ pub trait QualityControl: SnapData {
     }
 
     /// [ATAC QC] Compute TSS enrichment.
-    fn tss_enrichment<'a>(&self, promoter: &'a TssRegions) -> Result<(Vec<f64>, TSSe<'a>)> {
+    ///
+    /// Returns, for each cell, its TSS enrichment score and the number of its
+    /// insertions within 50 bp of a TSS (see [`TSSe::tss_window_count`]), plus
+    /// the profile pooled over every cell.
+    fn tss_enrichment<'a>(
+        &self,
+        promoter: &'a TssRegions,
+    ) -> Result<(Vec<(f64, u64)>, TSSe<'a>)> {
         let library_tsse = Arc::new(Mutex::new(TSSe::new(promoter)));
         let scores = self
             .get_fragment_iter(2000)?
@@ -113,7 +120,7 @@ pub trait QualityControl: SnapData {
                             let mut tsse = TSSe::new(promoter);
                             fragments.into_iter().for_each(|x| tsse.add(&x));
                             library_tsse.lock().unwrap().add_from(&tsse);
-                            tsse.result().0
+                            (tsse.result().0, tsse.tss_window_count(50))
                         })
                         .collect::<Vec<_>>(),
                 )
@@ -819,6 +826,21 @@ impl<'a> TSSe<'a> {
         &self.counts
     }
 
+    /// Insertions within `half_width` bp of a TSS, counted once for each TSS
+    /// they are that close to.
+    ///
+    /// With `half_width = 50` this is ArchR's `ReadsInTSS`: the insertions, both
+    /// ends of every fragment, in a 101 bp window centred on each distinct TSS
+    /// (`R/CreateArrow.R`, lines 879 and 916). ArchR scales browser tracks by
+    /// it. The profile already holds this count position by position, so it
+    /// costs nothing beyond the pass that computes the enrichment score.
+    pub fn tss_window_count(&self, half_width: u64) -> u64 {
+        let centre = self.promoters.window_size;
+        let lo = centre.saturating_sub(half_width) as usize;
+        let hi = ((centre + half_width) as usize).min(self.counts.len() - 1);
+        self.counts[lo..=hi].iter().sum()
+    }
+
     pub fn add(&mut self, frag: &Fragment) {
         frag.to_insertions().into_iter().for_each(|ins| {
             self.n_total += 1;
@@ -828,8 +850,12 @@ impl<'a> TSSe<'a> {
                 .find(&ins)
                 .for_each(|(promoter, is_fwd)| {
                     overlapped = true;
+                    // Both strands count from the window's end. Its start is
+                    // clamped at 0 for a TSS within `window_size` of the
+                    // chromosome start, and counting from there would shift
+                    // that TSS's whole profile off its centre.
                     let pos = if *is_fwd {
-                        ins.start() - promoter.start()
+                        ins.start() + self.promoters.len() as u64 - promoter.end()
                     } else {
                         promoter.end() - 1 - ins.start()
                     };

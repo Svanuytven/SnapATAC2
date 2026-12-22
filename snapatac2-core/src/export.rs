@@ -781,6 +781,26 @@ mod tests {
 }
 
 
+/// The total signal of each stored track: the sum of its values over every
+/// base, read from the file's header rather than from its data.
+///
+/// For the 1 bp insertion tracks that `ex.pseudobulk_coverage` writes this is
+/// the group's total number of insertions, which is what a track is divided by
+/// to give insertions per million.
+pub fn read_coverage_totals(files: &[String]) -> Result<Vec<f64>> {
+    files
+        .iter()
+        .map(|path| {
+            let mut reader = BigWigRead::open_file(path)
+                .map_err(|e| anyhow!("could not open {}: {}", path, e))?;
+            let summary = reader
+                .get_summary()
+                .map_err(|e| anyhow!("could not read the summary of {}: {}", path, e))?;
+            Ok(summary.sum)
+        })
+        .collect()
+}
+
 /// Read binned coverage of one region from stored bigWig tracks.
 ///
 /// Returns one vector per file, in the order the files are given, each holding

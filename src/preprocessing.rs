@@ -526,10 +526,12 @@ pub(crate) fn tss_enrichment<'py>(
             $data.tss_enrichment(&promoters)
         };
     }
-    let (scores, tsse) = crate::with_anndata!(&anndata, run)?;
+    let (per_cell, tsse) = crate::with_anndata!(&anndata, run)?;
+    let (scores, n_tss_insertions): (Vec<f64>, Vec<u64>) = per_cell.into_iter().unzip();
     let library_tsse = tsse.result();
     let mut result = HashMap::new();
     result.insert("tsse", scores.into_pyobject(py)?);
+    result.insert("n_tss_insertions", n_tss_insertions.into_pyobject(py)?);
     result.insert("library_tsse", library_tsse.0.into_pyobject(py)?.into_any());
     result.insert(
         "frac_overlap_TSS",
