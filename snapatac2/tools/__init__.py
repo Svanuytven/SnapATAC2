@@ -7,6 +7,7 @@ from ._annotate_peaks import annotate_peaks
 from ._reproducible_peaks import reproducible_peaks
 from ._call_peaks import macs3, merge_peaks
 from ._diff import marker_regions, diff_test
+from ._markers import marker_features, get_markers
 from ._network import *
 from ._motif import motif_enrichment
 from ._integration import transfer_labels

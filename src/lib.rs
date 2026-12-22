@@ -3,6 +3,7 @@ mod call_peaks;
 mod embedding;
 mod export;
 mod knn;
+mod marker;
 mod motif;
 mod network;
 mod preprocessing;
@@ -81,6 +82,7 @@ fn _snapatac2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
 
     m.add_function(wrap_pyfunction!(network::link_region_to_gene, m)?)?;
+    m.add_function(wrap_pyfunction!(marker::marker_test, m)?)?;
 
     m.add_function(wrap_pyfunction!(utils::aggregate_x, m)?)?;
     m.add_function(wrap_pyfunction!(utils::jaccard_similarity, m)?)?;

@@ -23,6 +23,11 @@ def marker_regions(
     -------------
     - Do NOT treat these markers as regression-adjusted differential results;
       use :func:`diff_test` for hypothesis testing between two cell groups.
+    - Do NOT use this where ArchR's `getMarkerFeatures` is meant. It ranks
+      each group's summed accessibility by z-score across groups, with no
+      test between cells and no background matched on bias. Use
+      :func:`marker_features` and :func:`get_markers`, which return the same
+      mapping.
     - Do NOT pass a grouping key that is absent from `data.obs`.
 
     Parameters

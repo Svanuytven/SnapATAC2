@@ -2,6 +2,7 @@ pub mod embedding;
 pub mod export;
 pub mod feature_count;
 pub mod genome;
+pub mod marker;
 pub mod motif;
 pub mod network;
 pub mod preprocessing;
