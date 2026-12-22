@@ -1,9 +1,10 @@
 """Tests of `pl.browser_tracks` and the pieces under it.
 
-Every number on a browser track comes from `_track_values`, so most of these
-check it against an independent count of insertions from the fragment file.
-The figure tests need Matplotlib, which is not a dependency, and skip without
-it. The ArchR tests need ArchR's `PBSmall.tsv.gz`, which is GPL and so is not in
+Every number on a browser track comes from `_track_values`, tiles for ArchR's
+look, or from `_window_values` on top of it, a sliding window for Signac's, so
+most of these check those against an independent count of insertions from the
+fragment file. The figure tests need Matplotlib, which is not a dependency, and
+skip without it. The ArchR tests need ArchR's `PBSmall.tsv.gz`, which is GPL and so is not in
 this repository; set `ARCHR_PBSMALL` to its path, or keep an ArchR checkout
 beside this one.
 """
@@ -23,12 +24,17 @@ from snapatac2.plotting._browser import (
     _cell_draw,
     _gene_region,
     _group_labels,
+    _hue_pal,
     _pack_rows,
     _parse_region,
+    _signif,
+    _thin,
     _track_values,
+    _window_values,
 )
 
 REFERENCE = Path(__file__).parent / "data" / "archr_reference"
+HUE_PAL = Path(__file__).parent / "data" / "ggplot2_hue_pal.txt"
 CHROM_SIZES = {"chr1": 10_000, "chr2": 10_000}
 
 
@@ -89,6 +95,19 @@ def _count(rows, barcodes, chrom, start, end, bin_size):
     return counts
 
 
+def _window_count(rows, barcodes, chrom, start, end, window):
+    """Insertions in the window centred on each base, as Signac's `roll_sum`.
+
+    RcppRoll's `align = "center"` reaches `(n - 1) // 2` bases left of a base
+    and `n // 2` right of it (`getLeftOffset` and `getRightOffset` in
+    `src/RcppRoll.cpp`), so 49 and 50 for Signac's window of 100. Positions
+    before the chromosome start count nothing, as there are none.
+    """
+    left, right = (window - 1) // 2, window // 2
+    per_base = _count(rows, barcodes, chrom, start - left, end + right, 1)
+    return np.lib.stride_tricks.sliding_window_view(per_base, window).sum(axis=1)
+
+
 def _total(rows, barcodes):
     """A group's insertions over the whole genome, the CPM denominator."""
     barcodes = set(barcodes)
@@ -98,6 +117,22 @@ def _total(rows, barcodes):
 def _members(adata, labels, group):
     names = np.asarray(adata.obs_names, dtype=object)
     return list(names[labels == group])
+
+
+def _backend(tmp_path, kind):
+    """The synthetic data as in-memory AnnData, backed AnnData or AnnDataSet."""
+    if kind == "dataset":
+        one, rows_one = _data(tmp_path, file=tmp_path / "one.h5ad", seed=0, prefix="ONE")
+        two, rows_two = _data(tmp_path, file=tmp_path / "two.h5ad", seed=1, prefix="TWO")
+        one.close()
+        two.close()
+        adata = snap.AnnDataSet(
+            adatas=[("one", str(tmp_path / "one.h5ad")), ("two", str(tmp_path / "two.h5ad"))],
+            filename=str(tmp_path / "set.h5ads"),
+        )
+        adata.obs["grp"] = [_group_of(b) for b in adata.obs_names]
+        return adata, rows_one + rows_two
+    return _data(tmp_path, file=tmp_path / "d.h5ad" if kind == "backed" else None)
 
 
 # ---------------------------------------------------------------------------
@@ -287,6 +322,12 @@ def test_axis_top_is_a_quantile_of_the_bins_with_signal():
             _axis_top(values, bad)
 
 
+def test_signif_writes_three_digits_without_an_exponent():
+    """The range in a track's title, as R's `signif` and `as.character` give it."""
+    got = [_signif(v) for v in (39573.2, 389.91, 3.456, 0.001234, 0.0, 2.5, 123456789)]
+    assert got == ["39600", "390", "3.46", "0.00123", "0", "2.5", "123000000"]
+
+
 def test_cell_draw_is_seeded_and_independent_of_other_groups():
     cells = np.arange(100)
     a = _cell_draw(7, "A", cells, 10)
@@ -307,20 +348,7 @@ def test_cell_draw_is_seeded_and_independent_of_other_groups():
 @pytest.mark.parametrize("kind", ["memory", "backed", "dataset"])
 def test_track_values_equal_a_count_of_insertions(tmp_path, kind):
     """Raw and CPM values per group, against a count from the fragment file."""
-    if kind == "dataset":
-        one, rows_one = _data(tmp_path, file=tmp_path / "one.h5ad", seed=0, prefix="ONE")
-        two, rows_two = _data(tmp_path, file=tmp_path / "two.h5ad", seed=1, prefix="TWO")
-        one.close()
-        two.close()
-        adata = snap.AnnDataSet(
-            adatas=[("one", str(tmp_path / "one.h5ad")), ("two", str(tmp_path / "two.h5ad"))],
-            filename=str(tmp_path / "set.h5ads"),
-        )
-        adata.obs["grp"] = [_group_of(b) for b in adata.obs_names]
-        rows = rows_one + rows_two
-    else:
-        adata, rows = _data(tmp_path, file=tmp_path / "d.h5ad" if kind == "backed" else None)
-
+    adata, rows = _backend(tmp_path, kind)
     labels = _group_labels(adata, "grp")
     show = ["C", "A", "B"]
     for chrom, start, end, bin_size in [("chr1", 1000, 3000, 100), ("chr2", 600, 1550, 37)]:
@@ -457,6 +485,130 @@ def test_track_values_reject_what_they_cannot_honour(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Signac's sliding window
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["memory", "backed", "dataset"])
+def test_window_values_equal_a_windowed_count_of_insertions(tmp_path, kind):
+    """Each base's insertions within the centred window, raw and CPM.
+
+    `max_points` is the region's width, so nothing is thinned and each value
+    is drawn at the middle of its base.
+    """
+    adata, rows = _backend(tmp_path, kind)
+    labels = _group_labels(adata, "grp")
+    show = ["C", "A", "B"]
+    for chrom, start, end, window in [
+        ("chr1", 1000, 3000, 100), ("chr2", 600, 1550, 37), ("chr1", 2000, 2300, 1),
+    ]:
+        x, raw = _window_values(adata, chrom, start, end, labels, show, window=window,
+                                max_points=end - start, normalize=None)
+        _, cpm = _window_values(adata, chrom, start, end, labels, show, window=window,
+                                max_points=end - start, normalize="cpm")
+        np.testing.assert_array_equal(x, np.arange(start, end) + 0.5)
+        for i, g in enumerate(show):
+            members = _members(adata, labels, g)
+            expected = _window_count(rows, members, chrom, start, end, window)
+            assert expected.sum() > 0
+            np.testing.assert_array_equal(raw[i], expected)
+            np.testing.assert_allclose(cpm[i], expected / _total(rows, members) * 1e6)
+    if kind != "memory":
+        adata.close()
+
+
+def test_window_values_reach_both_ends_of_a_chromosome(tmp_path):
+    """A window is read past the region, but nothing comes from before base 0
+    or after the chromosome's last base, and the reads there do not fail."""
+    frags = {
+        "CELL00": [(0, 30), (5, 60), (70, 200), (9900, 9990)],
+        "CELL01": [(2, 90), (10, 150), (9960, 9999)],
+    }
+    rows = [("chr1", s, e, bc) for bc, fs in frags.items() for s, e in fs]
+    path = tmp_path / "ends.tsv"
+    path.write_text("".join(f"{c}\t{s}\t{e}\t{b}\t1\n" for c, s, e, b in rows))
+    adata = _import(path)
+    adata.obs["grp"] = [_group_of(b) for b in adata.obs_names]
+    labels = _group_labels(adata, "grp")
+    for start, end, window in [(0, 150, 37), (20, 150, 100), (9900, 10_000, 100)]:
+        x, raw = _window_values(adata, "chr1", start, end, labels, ["A", "B"],
+                                window=window, normalize=None)
+        assert x.size == end - start
+        for i, g in enumerate("AB"):
+            expected = _window_count(rows, _members(adata, labels, g), "chr1", start, end, window)
+            assert expected.sum() > 0
+            np.testing.assert_array_equal(raw[i], expected)
+
+
+def test_window_values_from_stored_tracks_equal_the_fragments(tmp_path):
+    """Stored 1 bp tracks give each base the insertions the fragments give."""
+    adata, rows = _data(tmp_path)
+    snap.tl.pseudobulk(adata, groupby="grp", sample_key=None, min_cells=2)
+    tracks = snap.ex.pseudobulk_coverage(adata, groupby="grp", out_dir=str(tmp_path / "t"))
+    labels = _group_labels(adata, "grp")
+    show = ["A", "B", "C"]
+    for normalize in (None, "cpm"):
+        x, stored = _window_values(adata, "chr1", 1000, 3000, labels, show, window=100,
+                                   tracks=tracks, normalize=normalize)
+        _, counted = _window_values(adata, "chr1", 1000, 3000, labels, show, window=100,
+                                    normalize=normalize)
+        np.testing.assert_allclose(stored, counted)
+    _, raw = _window_values(adata, "chr1", 1000, 3000, labels, show, window=100,
+                            tracks=tracks, normalize=None)
+    for i, g in enumerate(show):
+        np.testing.assert_array_equal(
+            raw[i], _window_count(rows, _members(adata, labels, g), "chr1", 1000, 3000, 100)
+        )
+
+
+def test_window_values_reject_an_empty_window(tmp_path):
+    adata, _ = _data(tmp_path)
+    labels = _group_labels(adata, "grp")
+    with pytest.raises(ValueError, match="bin_size must be at least 1"):
+        _window_values(adata, "chr1", 1000, 3000, labels, ["A"], window=0)
+
+
+def test_thin_keeps_every_base_of_a_narrow_region():
+    sums = np.arange(12, dtype=float).reshape(2, 6)
+    x, kept = _thin(100, sums, max_points=6)
+    np.testing.assert_array_equal(x, 100.5 + np.arange(6))
+    np.testing.assert_array_equal(kept, sums)
+
+
+def test_thin_keeps_the_maximum_of_each_stretch():
+    """Signac draws 3,000 random positions, which can miss a 1 bp peak. The
+    maximum of each stretch of bases cannot: every spike survives at full height."""
+    rng = np.random.default_rng(3)
+    width = 10_001
+    sums = np.zeros((2, width))
+    spikes = rng.choice(width, size=50, replace=False)
+    sums[0, spikes] = rng.uniform(1, 10, spikes.size)
+    sums[1] = rng.uniform(0, 1, width)
+    x, kept = _thin(5000, sums, max_points=4000)
+    # Stretches of 3 bases, the last holding the 2 left over.
+    assert kept.shape == (2, 3334)
+    np.testing.assert_array_equal(x[:2], [5001.5, 5004.5])
+    assert x[-1] == 5000 + (9999 + 10_001) / 2
+    for i in range(kept.shape[1]):
+        np.testing.assert_array_equal(kept[:, i], sums[:, 3 * i:3 * i + 3].max(axis=1))
+    assert np.isin(sums[0, spikes], kept[0]).all()
+    assert kept[0].max() == sums[0].max()
+
+
+def test_hue_pal_is_ggplot2s_default_palette():
+    """Signac's colours, `scales::hue_pal()(n)`, hex code for hex code.
+
+    The reference holds R's own output for n = 1 to 60, 1,830 colours, written
+    by R 4.5.3 with scales 1.4.0 and farver 2.1.2:
+    `Rscript -e 'for (n in 1:60) cat(scales::hue_pal()(n), "\\n")'`.
+    """
+    palettes = [line.split() for line in HUE_PAL.read_text().splitlines()]
+    assert [len(p) for p in palettes] == list(range(1, 61))
+    for n, palette in enumerate(palettes, 1):
+        assert _hue_pal(n) == palette
+
+
+# ---------------------------------------------------------------------------
 # The figure
 # ---------------------------------------------------------------------------
 
@@ -474,16 +626,118 @@ def _annotation_tables():
     return genes, exons
 
 
+_PEAKS = pl.DataFrame({"chrom": ["chr1", "chr1"], "start": [1500, 2900], "end": [1700, 3100]})
+_HIGHLIGHT = ["chr1:2000-2200", (3500, 3600)]
+
+
+def _hex(colour):
+    from matplotlib.colors import to_hex
+
+    return to_hex(colour).upper()
+
+
 @pytest.mark.parametrize("backed", [False, True])
-def test_browser_tracks_draws_what_track_values_computed(tmp_path, backed):
+def test_signac_look_draws_what_window_values_computed(tmp_path, backed):
+    """The default look: Signac's panels, values and colours, genes above peaks."""
     pytest.importorskip("matplotlib")
     adata, _ = _data(tmp_path, file=tmp_path / "d.h5ad" if backed else None)
-    peaks = pl.DataFrame({"chrom": ["chr1", "chr1"], "start": [1500, 2900], "end": [1700, 3100]})
     out = tmp_path / "tracks.pdf"
     fig = snap.pl.browser_tracks(
-        adata, "chr1:1000-4000", groupby="grp", peaks=peaks,
-        genes=_annotation_tables(), highlight=["chr1:2000-2200", (3500, 3600)],
-        out_file=out,
+        adata, "chr1:1000-4000", groupby="grp", peaks=_PEAKS,
+        genes=_annotation_tables(), highlight=_HIGHLIGHT, out_file=out,
+    )
+    assert out.read_bytes()[:4] == b"%PDF"
+    axes = fig.axes
+    assert len(axes) == 3 + 1 + 1  # A, B, C, then the genes, then the peaks
+    coverage, gene_axis, peak_axis = axes[:3], axes[3], axes[4]
+    # The coverage panels touch, as `facet_wrap` with `panel.spacing.y = 0`
+    # draws them, and each group is named in a strip on its left.
+    for upper, lower in zip(coverage, coverage[1:]):
+        assert upper.get_position().y0 == pytest.approx(lower.get_position().y1)
+    assert [[t.get_text() for t in ax.texts] for ax in coverage] == [["A"], ["B"], ["C"]]
+    assert axes[-1].get_xlabel() == "chr1 position (bp)"
+
+    labels = _group_labels(adata, "grp")
+    x, values = _window_values(adata, "chr1", 1000, 4000, labels, ["A", "B", "C"], window=100)
+    y0, y1 = _axis_top(values, 0.999)
+    titles = [t.get_text() for t in fig.texts]
+    assert f"Insertions per million\n(range 0 - {_signif(y1)})" in titles
+    assert {"Genes", "Peaks"} <= set(titles)
+    for ax, row, colour in zip(coverage, values, _hue_pal(3)):
+        # ggplot2 pads the axis by 5% at each end; its breaks stay inside.
+        assert ax.get_ylim() == pytest.approx((y0 - 0.05 * y1, 1.05 * y1))
+        assert ax.get_yticks().min() >= 0 and ax.get_yticks().max() <= y1
+        area = ax.collections[0]
+        assert _hex(area.get_facecolor()[0]) == colour
+        drawn = {(round(a, 3), round(b, 6)) for a, b in area.get_paths()[0].vertices}
+        assert all((round(a, 3), round(b, 6)) in drawn for a, b in zip(x, row))
+        assert max(b for _, b in drawn) == pytest.approx(row.max())
+
+    # Genes: exons, bodies, then an open arrowhead every 3,000 / 50 = 60 bp
+    # and one at the end of each body, pointing the way the gene is read, in
+    # Signac's strand colours. Each head is drawn arm, tip, arm.
+    assert {t.get_text() for t in gene_axis.texts} == {"FWD", "REV"}
+    exons, bodies, heads = gene_axis.collections
+    assert sorted(tuple(s[:, 0]) for s in bodies.get_segments()) == [(1200, 2000), (2600, 3900)]
+    assert sorted(tuple(s[:, 0]) for s in exons.get_segments()) == [
+        (1200, 1300), (1800, 2000), (2600, 2700), (3700, 3900),
+    ]
+    strand = [_hex(c) for c in heads.get_colors()]
+    plus = [s for s, c in zip(heads.get_segments(), strand) if c == "#00008B"]
+    minus = [s for s, c in zip(heads.get_segments(), strand) if c == "#006400"]
+    assert len(plus) == 14 + 1 and len(minus) == 22 + 1
+    assert all(s[0, 0] < s[1, 0] > s[2, 0] and 1200 < s[1, 0] <= 2000 for s in plus)
+    assert all(s[0, 0] > s[1, 0] < s[2, 0] and 2600 <= s[1, 0] < 3900 for s in minus)
+    assert max(s[1, 0] for s in plus) == 2000 and min(s[1, 0] for s in minus) == 2600
+
+    # One peak set, drawn dimgrey as `PeakPlot` does.
+    (peak_lines,) = peak_axis.collections
+    assert [_hex(c) for c in peak_lines.get_colors()] == ["#696969"]
+    assert [tuple(s[:, 0]) for s in peak_lines.get_segments()] == [(1500, 1700), (2900, 3100)]
+    # Both highlights shade the coverage, grey at alpha 0.2, as in Signac.
+    for ax in coverage:
+        assert len(ax.patches) == 2
+        assert all(p.get_alpha() == 0.2 for p in ax.patches)
+    assert not gene_axis.patches and not peak_axis.patches
+    if backed:
+        adata.close()
+
+
+def test_signac_look_keeps_a_groups_colour_when_others_are_left_out(tmp_path):
+    """ggplot2's palette is taken over every group, as Signac's `CoverageTrack`."""
+    pytest.importorskip("matplotlib")
+    adata, _ = _data(tmp_path)
+    fig = snap.pl.browser_tracks(adata, "chr1:1000-4000", groupby="grp", groups=["C", "B"],
+                                 peaks=None)
+    colours = [_hex(ax.collections[0].get_facecolor()[0]) for ax in fig.axes]
+    assert colours == ["#619CFF", "#00BA38"]  # C and B of hue_pal()(3)
+
+
+def test_signac_look_thins_a_wide_region_without_losing_its_peak(tmp_path):
+    """A region wider than 4,000 bp is drawn from each stretch's maximum."""
+    pytest.importorskip("matplotlib")
+    adata, _ = _data(tmp_path)
+    fig = snap.pl.browser_tracks(adata, "chr1:0-9000", groupby="grp", peaks=None, ylim=None)
+    labels = _group_labels(adata, "grp")
+    _, full = _window_values(adata, "chr1", 0, 9000, labels, ["A", "B", "C"], window=100,
+                             max_points=9000)
+    for ax, row in zip(fig.axes, full):
+        drawn = ax.collections[0].get_paths()[0].vertices
+        assert len({round(a, 3) for a, _ in drawn}) <= 4000 + 2
+        assert drawn[:, 1].max() == pytest.approx(row.max())
+        # With ylim=None the shared range stops at the tallest base of any
+        # group, and the axis 5% above it.
+        assert ax.get_ylim()[1] == pytest.approx(1.05 * full.max())
+
+
+@pytest.mark.parametrize("backed", [False, True])
+def test_archr_look_draws_what_track_values_computed(tmp_path, backed):
+    pytest.importorskip("matplotlib")
+    adata, _ = _data(tmp_path, file=tmp_path / "d.h5ad" if backed else None)
+    out = tmp_path / "tracks.pdf"
+    fig = snap.pl.browser_tracks(
+        adata, "chr1:1000-4000", groupby="grp", peaks=_PEAKS,
+        genes=_annotation_tables(), highlight=_HIGHLIGHT, style="archr", out_file=out,
     )
     assert out.read_bytes()[:4] == b"%PDF"
     axes = fig.axes
@@ -507,36 +761,54 @@ def test_browser_tracks_draws_what_track_values_computed(tmp_path, backed):
         adata.close()
 
 
-def test_browser_tracks_finds_a_genes_window(tmp_path):
+@pytest.mark.parametrize("style", ["signac", "archr"])
+def test_browser_tracks_finds_a_genes_window(tmp_path, style):
     pytest.importorskip("matplotlib")
     adata, _ = _data(tmp_path)
     fig = snap.pl.browser_tracks(adata, gene="rev", upstream=1000, downstream=500,
                                  groupby="grp", groups=["B", "A"], peaks=None,
-                                 genes=_annotation_tables())
+                                 genes=_annotation_tables(), style=style)
     # REV is on the minus strand, 0-based [2600, 3900), so its TSS is 3899.
-    assert fig.axes[0].get_title(loc="left") == "chr1:2899-4400"
-    assert [t.get_text() for t in fig.axes[0].texts if t.get_text() in ("A", "B")] == ["B"]
+    assert fig.axes[0].get_xlim() == (2899, 4400)
     assert len(fig.axes) == 2 + 1  # B, A and the genes; no peak row
+    if style == "archr":
+        assert fig.axes[0].get_title(loc="left") == "chr1:2899-4400"
+        assert [t.get_text() for t in fig.axes[0].texts if t.get_text() in ("A", "B")] == ["B"]
+    else:
+        assert [ax.texts[0].get_text() for ax in fig.axes[:2]] == ["B", "A"]
 
 
-def test_browser_tracks_draws_stored_peaks_per_group(tmp_path):
+@pytest.mark.parametrize("style", ["signac", "archr"])
+def test_browser_tracks_draws_stored_peaks_per_group(tmp_path, style):
     pytest.importorskip("matplotlib")
     adata, _ = _data(tmp_path)
     adata.uns["reproducible_peaks"] = {
         "A": pl.DataFrame({"chrom": ["chr1"], "start": [1500], "end": [1700]}).to_pandas(),
         "B": pl.DataFrame({"chrom": ["chr1"], "start": [2500], "end": [2700]}).to_pandas(),
     }
-    fig = snap.pl.browser_tracks(adata, "chr1:1000-4000", groupby="grp")
+    fig = snap.pl.browser_tracks(adata, "chr1:1000-4000", groupby="grp", style=style)
     peak_axis = fig.axes[3]
-    assert [t.get_text() for t in peak_axis.get_yticklabels()] == ["A", "B"]
-    assert len(peak_axis.patches) == 2
+    if style == "archr":
+        assert [t.get_text() for t in peak_axis.get_yticklabels()] == ["A", "B"]
+        assert len(peak_axis.patches) == 2
+    else:
+        # A row per group, the first on top, named in the strip column and
+        # drawn in the group's colour.
+        assert [t.get_text() for t in peak_axis.texts] == ["A", "B"]
+        assert [t.xy[1] for t in peak_axis.texts] == [1, 0]
+        rows = peak_axis.collections
+        assert [[tuple(s[:, 0]) for s in r.get_segments()] for r in rows] == [
+            [(1500, 1700)], [(2500, 2700)],
+        ]
+        assert [_hex(r.get_colors()[0]) for r in rows] == _hue_pal(3)[:2]
 
 
-def test_browser_tracks_draws_no_peak_row_on_a_backed_object_without_peaks(tmp_path):
+@pytest.mark.parametrize("style", ["signac", "archr"])
+def test_browser_tracks_draws_no_peak_row_on_a_backed_object_without_peaks(tmp_path, style):
     """A backed uns raises RuntimeError, not KeyError, for a key it lacks."""
     pytest.importorskip("matplotlib")
     adata, _ = _data(tmp_path, file=tmp_path / "d.h5ad")
-    fig = snap.pl.browser_tracks(adata, "chr1:1000-4000", groupby="grp")
+    fig = snap.pl.browser_tracks(adata, "chr1:1000-4000", groupby="grp", style=style)
     assert len(fig.axes) == 3
     adata.close()
 
@@ -554,6 +826,8 @@ def test_browser_tracks_rejects_contradictory_arguments(tmp_path):
         snap.pl.browser_tracks(adata, "chr1:1000-4000", groupby="grp", groups=["A", "D"])
     with pytest.raises(ValueError, match="empty"):
         snap.pl.browser_tracks(adata, "chr1:4000-1000", groupby="grp")
+    with pytest.raises(ValueError, match="style must be 'signac' or 'archr'"):
+        snap.pl.browser_tracks(adata, "chr1:1000-4000", groupby="grp", style="ggplot")
 
 
 # ---------------------------------------------------------------------------
