@@ -297,3 +297,59 @@ def test_coverage_counts_insertions_in_bins(tmp_path):
 
     with pytest.raises(Exception):
         sa.get_coverage(data, "chr1:1000-1100", groups, 50, "rpkm")
+
+_TEST_MEME = """MEME version 4
+
+ALPHABET= ACGT
+
+strands: + -
+
+Background letter frequencies
+A 0.25 C 0.25 G 0.25 T 0.25
+
+MOTIF ACGTACGT_test
+letter-probability matrix: alength= 4 w= 8 nsites= 20 E= 0
+ 0.97 0.01 0.01 0.01
+ 0.01 0.97 0.01 0.01
+ 0.01 0.01 0.97 0.01
+ 0.01 0.01 0.01 0.97
+ 0.97 0.01 0.01 0.01
+ 0.01 0.97 0.01 0.01
+ 0.01 0.01 0.97 0.01
+ 0.01 0.01 0.01 0.97
+"""
+
+def test_motif_test_pvalue_includes_the_observed_count(tmp_path):
+    """The enrichment p-value must be P(X >= k), not P(X > k) (defect 4).
+
+    `statrs`' `sf(x)` is P(X > x), so the reported p-value left out the observed
+    count itself and was too small by one term of the binomial.
+    """
+    from scipy.stats import binom
+
+    meme = tmp_path / "test.meme"
+    meme.write_text(_TEST_MEME)
+    scanner = snap.read_motifs(str(meme))[0].with_nucl_prob()
+
+    hit = "TTTTACGTACGTTTTT"
+    miss = "TTTTTTTTTTTTTTTT"
+    assert scanner.exist(hit, 1e-4, True) and not scanner.exist(miss, 1e-4, True)
+
+    # 2 of 10 background sequences carry the motif, so p = 0.2.
+    test = scanner.with_background([hit] * 2 + [miss] * 8, 1e-4)
+
+    log_fc, pval = test.test([hit] * 5 + [miss] * 5)
+    assert log_fc == pytest.approx(np.log2((5 / 10) / 0.2))
+    assert pval == pytest.approx(binom.sf(4, 10, 0.2))      # P(X >= 5) = 0.032793
+    assert pval != pytest.approx(binom.sf(5, 10, 0.2))      # P(X > 5)  = 0.006369
+
+    # Depletion keeps the lower tail, which was already P(X <= k).
+    log_fc, pval = test.test([miss] * 10)
+    assert log_fc == -np.inf
+    assert pval == pytest.approx(binom.cdf(0, 10, 0.2))
+
+    # Every sequence carrying the motif must give the smallest possible p-value,
+    # P(X >= n), not P(X > n), which is 0.
+    log_fc, pval = test.test([hit] * 10)
+    assert pval == pytest.approx(binom.sf(9, 10, 0.2))
+    assert pval > 0
