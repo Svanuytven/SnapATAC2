@@ -15,6 +15,7 @@
   - Fix `tl.smooth`, which raised `TypeError` on every input because the arguments of its `isinstance` calls were swapped, and then multiplied the data by the diffusion operator from the right instead of the left. It now also accepts in-memory AnnData, and is listed in the API documentation.
   - Fix the look-ahead bound of the motif scanner, which took the log-odds of the most probable base of each position instead of the largest log-odds. With an uneven background a less probable base can score higher, so the bound was not an upper bound and the scan pruned windows that would have matched. Under the base frequencies of a real peak set, 52% of the human CIS-BP motifs have at least one position where the two disagree.
   - Fix the enrichment p-value of `PyDNAMotifTest.test`, which reported P(X > k) instead of P(X >= k) and so left out the observed count itself. For 5 of 10 target sequences against a background rate of 0.2 it reported 0.0064 where 0.0328 is correct. `tl.motif_enrichment` is unaffected: it runs its own binomial and hypergeometric tests in Python, which already use the `sf(k - 1)` convention.
+  - Fix `tl.macs3` with `n_jobs=1` leaving Python's global `tempfile.tempdir` pointing at the deleted temporary directory of the run, so that a second call in the same session, and anything else asking for a temporary file, failed with `FileNotFoundError`.
 
 ## Release 2.10.0 (released July 28, 2026)
 
