@@ -35,6 +35,7 @@ Peak calling
 .. autosummary::
    :toctree: _autosummary
 
+   tl.pseudobulk
    tl.macs3
    tl.merge_peaks
 

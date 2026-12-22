@@ -2,6 +2,11 @@
 
 ## Nightly (unreleased)
 
+### Features:
+
+  - Add `tl.pseudobulk`, which splits each group of cells into pseudobulk replicates following the rules of ArchR's `.identifyGroupsForPseudoBulk`: every sample with enough cells becomes a replicate, groups with too few such samples merge their remaining cells into the missing replicates, and groups with too few cells altogether get overlapping replicates. It writes a cell by replicate matrix to `obsm`, because a cell can belong to two overlapping replicates, and a replicate table to `uns`. Reproducible peak calling needs this.
+  - Add `ex.pseudobulk_coverage`, which stores a 1 bp Tn5 insertion track for each replicate and each group of `tl.pseudobulk`. Replicates that share no cell are written in one pass over the fragments. A region of a stored track is read without touching the fragments, which takes 1.2 ms where reading the fragments of an 8 million fragment dataset takes 2.3 s.
+
 ### Breaking Changes:
 
   - igraph is now an optional dependency, as it is GPL-licensed.
@@ -13,6 +18,8 @@
   - Fix `tl.spectral` with `sample_size` returning complex-valued embeddings with NumPy >= 2.5, which crashed on backed AnnData.
   - Fix `pl.coverage` counting fragments from every chromosome, not just the one the region is on, which gave the same track for the same window on any chromosome.
   - Fix `tl.smooth`, which raised `TypeError` on every input because the arguments of its `isinstance` calls were swapped, and then multiplied the data by the diffusion operator from the right instead of the left. It now also accepts in-memory AnnData, and is listed in the API documentation.
+  - Fix the adaptive kernel behind `tl.smooth`. The kernel width came from `int(nnz / 3)`, which is 0 for a cell with fewer than three stored neighbours, and the index then wrapped round to the cell's farthest neighbour instead of a near one. Where the chosen neighbour sat at distance 0, which happens when cells share an embedding, dividing by that width put nan in the row and each diffusion step carried it a hop further. A cell with no neighbours raised `IndexError`. The width is now at least the nearest neighbour, falls back to the nearest neighbour that is not coincident, and an isolated cell raises a message that names it. `make_markov_matrix` and `make_diffuse_operator` take `ka` to set the rank directly.
+  - Fix `read_motifs` aborting the interpreter on files it cannot read. Of the fields on MEME's `letter-probability matrix` line only `w=` is required, but the parser read the width as the text between `w=` and `nsites=`, so a valid file that omits `nsites=` but carries `E=` panicked. The parser also split the file on the letters `MOTIF` anywhere in it, so a motif whose own name contained them panicked. A motif now starts only at a line whose first token is `MOTIF`, and an unreadable file raises `ValueError` naming the line.
   - Fix the look-ahead bound of the motif scanner, which took the log-odds of the most probable base of each position instead of the largest log-odds. With an uneven background a less probable base can score higher, so the bound was not an upper bound and the scan pruned windows that would have matched. Under the base frequencies of a real peak set, 52% of the human CIS-BP motifs have at least one position where the two disagree.
   - Fix the enrichment p-value of `PyDNAMotifTest.test`, which reported P(X > k) instead of P(X >= k) and so left out the observed count itself. For 5 of 10 target sequences against a background rate of 0.2 it reported 0.0064 where 0.0328 is correct. `tl.motif_enrichment` is unaffected: it runs its own binomial and hypergeometric tests in Python, which already use the `sf(k - 1)` convention.
   - Fix `tl.macs3` with `n_jobs=1` leaving Python's global `tempfile.tempdir` pointing at the deleted temporary directory of the run, so that a second call in the same session, and anything else asking for a temporary file, failed with `FileNotFoundError`.

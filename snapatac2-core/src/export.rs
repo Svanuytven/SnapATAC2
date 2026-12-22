@@ -5,14 +5,14 @@ use crate::{
     utils::{self, Compression},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use bed_utils::bed::MergeBed;
 use bed_utils::extsort::ExternalChunk;
 use bed_utils::{
-    bed::{BEDLike, BedGraph, map::GIntervalMap},
+    bed::{BEDLike, BedGraph, GenomicRange, map::GIntervalMap},
     extsort::ExternalSorterBuilder,
 };
-use bigtools::BigWigWrite;
+use bigtools::{BigWigRead, BigWigWrite};
 use indicatif::{ParallelProgressIterator, ProgressIterator, style::ProgressStyle};
 use itertools::Itertools;
 use log::info;
@@ -778,4 +778,76 @@ mod tests {
             200,
         );
     }
+}
+
+
+/// Read binned coverage of one region from stored bigWig tracks.
+///
+/// Returns one vector per file, in the order the files are given, each holding
+/// `ceil((end - start) / bin_size)` values. A base with no data counts as 0,
+/// and so does a chromosome the file does not carry, which is not an error: the
+/// track of one group need not reach every chromosome.
+///
+/// A bin's value is the sum over its bases, so for a 1 bp insertion track it is
+/// the number of insertions in the bin. Reading costs the size of the region
+/// and the detail stored in it, not the number of fragments behind it.
+pub fn read_coverage_region(
+    files: &[String],
+    region: &GenomicRange,
+    bin_size: u64,
+) -> Result<Vec<Vec<f64>>> {
+    ensure!(
+        bin_size >= 1,
+        "bin_size must be at least 1, got {}",
+        bin_size
+    );
+    ensure!(
+        region.end() > region.start(),
+        "region {} is empty",
+        region.pretty_show()
+    );
+    let n_bins = (region.end() - region.start()).div_ceil(bin_size) as usize;
+
+    files
+        .iter()
+        .map(|path| {
+            let mut reader = BigWigRead::open_file(path)
+                .map_err(|e| anyhow!("could not open {}: {}", path, e))?;
+            let mut bins = vec![0.0f64; n_bins];
+            if !reader
+                .chroms()
+                .iter()
+                .any(|chrom| chrom.name == region.chrom())
+            {
+                return Ok(bins);
+            }
+            let intervals = reader
+                .get_interval(region.chrom(), region.start() as u32, region.end() as u32)
+                .map_err(|e| {
+                    anyhow!("could not read {} from {}: {}", region.pretty_show(), path, e)
+                })?;
+            for interval in intervals {
+                let interval = interval.map_err(|e| {
+                    anyhow!("could not read {} from {}: {}", region.pretty_show(), path, e)
+                })?;
+                // A stored interval can reach past the query, so clip it.
+                let start = (interval.start as u64).max(region.start());
+                let end = (interval.end as u64).min(region.end());
+                if end <= start {
+                    continue;
+                }
+                // Every base of the interval contributes `value`, so each bin
+                // gains `value` times the bases of the interval it holds.
+                let first = (start - region.start()) / bin_size;
+                let last = (end - 1 - region.start()) / bin_size;
+                for bin in first..=last {
+                    let bin_start = region.start() + bin * bin_size;
+                    let bin_end = (bin_start + bin_size).min(region.end());
+                    let overlap = end.min(bin_end) - start.max(bin_start);
+                    bins[bin as usize] += interval.value as f64 * overlap as f64;
+                }
+            }
+            Ok(bins)
+        })
+        .collect()
 }

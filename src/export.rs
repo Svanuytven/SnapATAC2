@@ -7,7 +7,7 @@ use snapatac2_core::{
 
 use anndata::Backend;
 use anndata_hdf5::H5;
-use anyhow::{bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use bed_utils::bed::{io::Reader, map::GIntervalMap, BEDLike, GenomicRange, Strand};
 use pyo3::{prelude::*, pybacked::PyBackedStr};
 use std::ops::Deref;
@@ -230,4 +230,28 @@ fn get_coverage_helper<A: SnapData>(
         });
     }
     Ok(counts)
+}
+
+
+/// Read binned coverage of one region from stored bigWig tracks.
+///
+/// One vector per file, in the order the files are given, each holding
+/// `ceil((end - start) / bin_size)` values. A base with no data counts as 0,
+/// and so does a whole chromosome the file does not carry, which is not an
+/// error: a track of one group need not reach every chromosome.
+///
+/// A bin's value is the sum over its bases, so for the 1 bp insertion tracks
+/// that `ex.pseudobulk_coverage` writes it is the number of insertions in the
+/// bin. Reading costs the size of the region, not the number of fragments
+/// behind it, which is what `pl.coverage` pays.
+#[pyfunction]
+#[pyo3(signature = (files, region, bin_size=100))]
+pub fn read_coverage_region(
+    files: Vec<String>,
+    region: &str,
+    bin_size: u64,
+) -> Result<Vec<Vec<f64>>> {
+    let region = GenomicRange::from_str(region)
+        .map_err(|_| anyhow!("could not read '{}' as chrom:start-end", region))?;
+    snapatac2_core::export::read_coverage_region(&files, &region, bin_size)
 }
