@@ -399,9 +399,12 @@ _EXPECTED_DEVIATIONS = {
     # ArchR counts a sample with exactly min_cells as passing but does not keep
     # it as a replicate, so S2 and S3 are merged into one of 80 cells.
     "two_samples_at_min_cells": [40, 40, 100],
-    # Drawing with replacement keeps the cells drawn at least once, and how many
-    # that is depends on the generator. ArchR got 26 and 27 of 45.
-    "very_few_cells_with_replacement": None,
+    # ArchR draws min_cells cells with replacement and then sets a 0/1 column
+    # from the draw, so the duplicates collapse and each replicate keeps only
+    # the cells drawn at least once: it got 26 and 27 of 45 where it asked for
+    # 40. The fork draws without replacement, so each replicate holds the 40 it
+    # was asked for; they still differ, each being an independent draw.
+    "very_few_cells_with_replacement": [40, 40],
     # ArchR moves exactly min_cells cells out of the passing samples, so its
     # replicates come out lopsided: 300 cells as 260 and 40, 120 as 80 and 40.
     # The fork moves enough for them to come out even.
@@ -443,11 +446,7 @@ def test_pseudobulk_matches_the_archr_reference_scenarios(scenario_name):
     ours = sorted(table["n_cells"])
     archr = sorted(archr_sizes[scenario_name])
     expected = _EXPECTED_DEVIATIONS.get(scenario_name, archr)
-    if expected is None:
-        # Only the count of replicates is comparable for a draw with replacement.
-        assert len(ours) == len(archr)
-        assert all(0 < n <= int(scenario["n_cells"]) for n in ours)
-    elif isinstance(expected, tuple):
+    if isinstance(expected, tuple):
         _, n_replicates = expected
         n_cells = int(scenario["n_cells"])
         assert len(ours) == n_replicates, f"ArchR: {archr}"
@@ -1337,7 +1336,9 @@ def test_annotate_peaks_warns_about_a_chromosome_the_annotation_lacks(tmp_path, 
         out = snap.tl.annotate_peaks(peaks, genome)
     assert "no genes on chr9" in caplog.text
     assert out.row(0, named=True)["peak_type"] == "Distal"
-    assert out.row(0, named=True)["nearest_gene"] == ""
+    # Null, not "" and not -1: there is nothing to measure to.
+    assert out.row(0, named=True)["nearest_gene"] is None
+    assert out.row(0, named=True)["dist_to_gene_start"] is None
 
 def test_annotate_peaks_runs_on_a_reproducible_peak_set(tmp_path):
     """The two functions have to compose: real columns, real coordinates."""
@@ -1456,3 +1457,196 @@ def test_annotate_peaks_reproduces_archrs_annotation():
     # ANKHD1-EIF4EBP3, and the tie goes the other way. Everything else matches.
     same = np.asarray(out["nearest_gene"]) == np.asarray(expected["nearestGene"])
     assert same.sum() >= expected.height - 1
+
+# --- Fixes from the review of the merged ArchR work, 22 Dec 2026 ---
+
+def test_read_gene_annotation_has_a_public_name(tmp_path):
+    """The changelog advertises it, so it must exist outside the private module."""
+    gtf = tmp_path / "a.gtf"
+    gtf.write_text(
+        'chr1\tt\ttranscript\t1001\t5000\t.\t+\t.\tgene_id "G1"; gene_name "AAA";\n'
+    )
+    assert hasattr(snap, "read_gene_annotation")
+    genes, _, _ = snap.read_gene_annotation(str(gtf))
+    assert list(genes["gene_name"]) == ["AAA"]
+
+def test_merge_peaks_marks_every_group_that_held_a_peak():
+    """Both `rank_by` paths have to agree on the group columns.
+
+    The Rust path marks every group with a peak overlapping the survivor. If
+    the other path marked only the group whose row won the contest, then
+    `merged.filter(pl.col("B"))` would quietly drop peaks B called.
+    """
+    def narrow(summits, scores):
+        return _peaks_at(summits).with_columns(
+            pl.col("start").cast(pl.UInt64),
+            pl.col("end").cast(pl.UInt64),
+            pl.col("peak").cast(pl.UInt64),
+            pl.Series("name", [f"p{i}" for i in range(len(summits))]),
+            pl.Series("score", [100] * len(summits), dtype=pl.UInt16),
+            pl.Series("strand", ["."] * len(summits)),
+            pl.Series("signal_value", [1.0] * len(summits)),
+            pl.Series("q_value", scores),
+        )
+
+    shared, only_b = 5_000, 50_000
+    groups = {"A": narrow([shared], [9.0]), "B": narrow([shared + 20, only_b], [8.0, 7.0])}
+    sizes = {"chr1": 100_000}
+    for rank_by in ("p_value", "q_value"):
+        merged = snap.tl.merge_peaks(groups, sizes, rank_by=rank_by)
+        rows = {
+            row["Peaks"]: (row["A"], row["B"])
+            for row in merged.iter_rows(named=True)
+        }
+        assert len(rows) == 2, rank_by
+        held = sorted(rows.values())
+        # The shared locus is held by both; the B-only locus by B alone.
+        assert held == [(False, True), (True, True)], (rank_by, rows)
+
+def test_overlapping_replicates_fill_min_cells():
+    """A replicate asked for `min_cells` cells must hold that many.
+
+    ArchR draws them with replacement and collapses the duplicates, so a group
+    of 45 asked for two replicates of 40 came out with 23 and 27.
+    """
+    from snapatac2.tools._pseudobulk import _overlapping_replicates
+
+    reps = _overlapping_replicates(
+        np.arange(45), min_cells=40, min_replicates=2, sample_ratio=0.8,
+        allow_resampling=True, group="G", rng=np.random.default_rng(0),
+    )
+    assert [m.size for _, _, m in reps] == [40, 40]
+    # Independent draws from the same 45 cells, so they still differ.
+    assert set(reps[0][2]) != set(reps[1][2])
+
+def test_overlapping_replicates_give_one_replicate_when_cells_run_short():
+    """At or below `min_cells` every draw is the whole group, so one will do."""
+    from snapatac2.tools._pseudobulk import _overlapping_replicates
+
+    reps = _overlapping_replicates(
+        np.arange(30), min_cells=40, min_replicates=2, sample_ratio=0.8,
+        allow_resampling=True, group="G", rng=np.random.default_rng(0),
+    )
+    assert len(reps) == 1
+    assert list(reps[0][2]) == list(range(30))
+
+def test_annotate_peaks_leaves_the_distance_null_where_it_cannot_measure(tmp_path):
+    """Not -1, which reads as 1 bp from the gene and passes a `< 2000` filter."""
+    genome = _annotation_genome(tmp_path)
+    peaks = _peaks_at([2000]).with_columns(
+        pl.Series("chrom", ["chr9"])  # no genes there
+    )
+    out = snap.tl.annotate_peaks(peaks, genome)
+    assert out["dist_to_gene_start"][0] is None
+    assert out["dist_to_tss"][0] is None
+    assert out["nearest_gene"][0] is None
+    assert out["peak_type"][0] == "Distal"
+
+def test_resolve_replicate_peaks_keeps_the_summit_at_the_chromosome_edge():
+    """`start + peak` must still name the summit once the start is clamped."""
+    from snapatac2.tools._reproducible_peaks import resolve_replicate_peaks
+
+    summit = 100
+    called = {
+        name: _peaks_at([summit], half_width=0).with_columns(
+            pl.col("start").cast(pl.UInt64),
+            pl.col("end").cast(pl.UInt64),
+            pl.col("peak").cast(pl.UInt64),
+        )
+        for name in ("R1", "R2")
+    }
+    peaks = resolve_replicate_peaks(called, half_width=250, reproducibility=2)
+    assert peaks.height == 1
+    assert int(peaks["start"][0]) == 0
+    assert int(peaks["start"][0]) + int(peaks["peak"][0]) == summit
+
+def test_distinct_cells_counts_a_shared_cell_once():
+    """ArchR's cap is on the group's distinct cells, not the sum of replicates."""
+    from snapatac2.tools._reproducible_peaks import _distinct_cells
+
+    # Three cells; replicate 0 holds cells 0 and 1, replicate 1 holds 1 and 2.
+    membership = ss.csc_matrix(
+        np.array([[1, 0], [1, 1], [0, 1]], dtype=np.float64)
+    )
+    assert _distinct_cells(membership, [0]) == 2
+    assert _distinct_cells(membership, [0, 1]) == 3  # not 4
+    assert _distinct_cells(membership, []) == 0
+
+def test_reproducible_peaks_caps_on_the_groups_distinct_cells(tmp_path):
+    """The cap follows the distinct count, so a shared cell does not raise it."""
+    from snapatac2.tools._reproducible_peaks import _distinct_cells
+
+    data = _reproducible_fragments(tmp_path, n_cells=30)
+    snap.tl.pseudobulk(
+        data, groupby="group", min_cells=50, min_replicates=2, max_cells=1000,
+    )
+    membership = data.obsm["pseudobulk"]
+    groups = list(data.uns["pseudobulk"]["group"])
+    columns = [j for j, g in enumerate(groups) if g == "G1"]
+    distinct = _distinct_cells(membership, columns)
+    summed = sum(int(membership[:, [j]].getnnz()) for j in columns)
+    assert summed > distinct, "the fixture no longer overlaps its replicates"
+
+    # Chosen so the cap is 2 on the summed count and 1 on the distinct one.
+    peaks_per_cell = 2 / summed
+    out = snap.tl.reproducible_peaks(
+        data, groupby="group", min_cells=5, peaks_per_cell=peaks_per_cell,
+        n_jobs=1, exclude_chroms=("chrM",), inplace=False,
+    )
+    assert int(distinct * peaks_per_cell) == 1
+    assert out["G1"].height == 1
+
+def test_nonoverlapping_peak_indices_drops_a_nan_rank():
+    """A NaN rank compares equal to every other, so it must lose outright."""
+    peaks = pl.DataFrame({
+        "chrom": ["chr1", "chr1"],
+        "start": pl.Series([1000, 1100], dtype=pl.UInt64),
+        "end": pl.Series([1501, 1601], dtype=pl.UInt64),
+        "peak": pl.Series([250, 250], dtype=pl.UInt64),
+        "rank": [float("nan"), 5.0],
+    })
+    assert sa.nonoverlapping_peak_indices(peaks, 250, "rank") == [1]
+
+def test_read_gene_annotation_reports_a_missing_file(tmp_path):
+    """A typo in the path must raise, not abort the interpreter."""
+    with pytest.raises(Exception, match="no such annotation file"):
+        snap.read_gene_annotation(str(tmp_path / "nope.gtf"))
+
+def test_read_gene_annotation_reads_an_mrna_feature(tmp_path):
+    """Ensembl's GFF3 calls a protein-coding transcript `mRNA`, not `transcript`."""
+    gff = tmp_path / "ensembl.gff3"
+    gff.write_text(
+        "chr1\te\tmRNA\t1001\t5000\t.\t+\t.\tgene_id=G1;gene_name=AAA\n"
+        "chr1\te\texon\t1001\t1200\t.\t+\t.\tgene_id=G1;gene_name=AAA\n"
+    )
+    genes, exons, tss = snap.read_gene_annotation(str(gff))
+    assert list(genes["gene_name"]) == ["AAA"]
+    assert exons.height == 1
+    assert list(tss["position"]) == [1000]
+
+def test_read_gene_annotation_keeps_one_gene_id_per_chromosome(tmp_path):
+    """A gene id on two sequences is two genes, not one spanning both."""
+    gtf = tmp_path / "dup.gtf"
+    gtf.write_text(
+        'chr1\tt\ttranscript\t1001\t2000\t.\t+\t.\tgene_id "G1"; gene_name "AAA";\n'
+        'chr2\tt\ttranscript\t90001\t91000\t.\t+\t.\tgene_id "G1"; gene_name "AAA";\n'
+    )
+    genes, _, _ = snap.read_gene_annotation(str(gtf))
+    assert genes.height == 2
+    spans = sorted(
+        (c, int(s), int(e))
+        for c, s, e in zip(genes["chrom"], genes["start"], genes["end"])
+    )
+    assert spans == [("chr1", 1000, 2000), ("chr2", 90000, 91000)]
+
+def test_merge_peaks_reports_a_column_it_needs(tmp_path):
+    """A peak table missing a narrowPeak column must raise, not panic."""
+    peaks = {"A": pl.DataFrame({
+        "chrom": ["chr1"],
+        "start": pl.Series([1000], dtype=pl.UInt64),
+        "end": pl.Series([1501], dtype=pl.UInt64),
+        "peak": pl.Series([250], dtype=pl.UInt64),
+        "p_value": [5.0],
+    })}
+    with pytest.raises(Exception, match="name"):
+        snap.tl.merge_peaks(peaks, {"chr1": 100_000})

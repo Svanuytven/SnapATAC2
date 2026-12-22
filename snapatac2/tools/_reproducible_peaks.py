@@ -326,7 +326,13 @@ def reproducible_peaks(
     out: dict[str, "pl.DataFrame"] = {}
     for group in dict.fromkeys(groups[j] for j in keep):
         members = [replicates[j] for j in keep if groups[j] == group]
-        cells_used = int(sum(n_cells[j] for j in keep if groups[j] == group))
+        # ArchR's cap is `length(unique(unlist(cellGroups)))* peaksPerCell`
+        # (`R/ReproduciblePeakSet.R`, line 167): the group's *distinct* cells.
+        # Summing over replicates counts twice every cell that two overlapping
+        # replicates share, which loosens the cap exactly where the group was
+        # too small to split cleanly.
+        columns = [j for j in keep if groups[j] == group]
+        cells_used = _distinct_cells(membership, columns)
         peaks = resolve_replicate_peaks(
             {name: called[name] for name in members if name in called},
             half_width=half_width,
@@ -408,12 +414,14 @@ def resolve_replicate_peaks(
         )
         # Kept as u64, the dtype `tl.macs3` writes, so `tl.merge_peaks` and
         # anything else that reads a peak table still accepts this one.
+        # `peak` is the summit's offset from `start`, so clamping the start at
+        # the chromosome's left edge has to move the offset with it, or
+        # `merge_peaks` and `annotate_peaks` read the wrong base as the summit.
+        clamped = np.maximum(summits - half_width, 0)
         peaks = peaks.with_columns(
-            pl.Series("start", np.maximum(summits - half_width, 0)).cast(pl.UInt64),
+            pl.Series("start", clamped).cast(pl.UInt64),
             pl.Series("end", summits + half_width + 1).cast(pl.UInt64),
-            pl.Series(
-                "peak", np.full(peaks.height, half_width, dtype=np.int64)
-            ).cast(pl.UInt64),
+            pl.Series("peak", summits - clamped).cast(pl.UInt64),
         )
         per_replicate[name] = (
             np.asarray(peaks["chrom"], dtype=object),
@@ -448,6 +456,20 @@ def resolve_replicate_peaks(
             )
         )
     return peaks
+
+
+def _distinct_cells(membership, columns) -> int:
+    """How many cells appear in at least one of these replicates.
+
+    ArchR caps a group's peaks at `length(unique(unlist(cellGroups))) *
+    peaksPerCell` (`R/ReproduciblePeakSet.R`, line 167): the group's *distinct*
+    cells. Summing the replicates' sizes counts twice every cell that two
+    overlapping replicates share, which loosens the cap exactly where the group
+    was too small to split cleanly.
+    """
+    if not columns:
+        return 0
+    return int(np.unique(membership[:, columns].tocoo().row).size)
 
 
 def _n_fraction(peaks, genome: Genome) -> np.ndarray:

@@ -19,7 +19,7 @@ struct Gene {
 
 #[derive(Default)]
 struct Annotation {
-    genes: HashMap<String, Gene>,
+    genes: HashMap<(String, String), Gene>,
     exon_chroms: Vec<String>,
     exon_starts: Vec<u64>,
     exon_ends: Vec<u64>,
@@ -37,7 +37,9 @@ impl Annotation {
         gene_id_key: &str,
     ) -> Result<()> {
         let ty = record.ty().to_string();
-        if ty != "transcript" && ty != "exon" {
+        // GENCODE and GTF call a transcript "transcript"; Ensembl's GFF3 calls
+        // a protein-coding one "mRNA". Anything else is skipped.
+        if ty != "transcript" && ty != "mRNA" && ty != "exon" {
             return Ok(());
         }
         // GFF and GTF are both 1-based and inclusive; everything here is the
@@ -77,7 +79,7 @@ impl Annotation {
         self.tss_names.push(name.clone());
 
         self.genes
-            .entry(id)
+            .entry((chrom.clone(), id))
             .and_modify(|g| {
                 g.left = g.left.min(left);
                 g.right = g.right.max(right);
@@ -99,7 +101,7 @@ impl Annotation {
         let mut starts = Vec::with_capacity(self.genes.len());
         let mut ends = Vec::with_capacity(self.genes.len());
         let mut strands = Vec::with_capacity(self.genes.len());
-        for (id, gene) in self.genes {
+        for ((_, id), gene) in self.genes {
             ids.push(id);
             names.push(gene.name);
             chroms.push(gene.chrom);
@@ -179,6 +181,11 @@ pub(crate) fn read_gene_annotation(
     } else {
         filename.clone()
     };
+    anyhow::ensure!(
+        filename.exists(),
+        "no such annotation file: {}",
+        filename.display()
+    );
     let open = || std::io::BufReader::new(utils::open_file_for_read(&filename));
     let annotation = match unzipped.extension().and_then(|x| x.to_str()) {
         Some("gff") | Some("gff3") => read_gff(open(), gene_name_key, gene_id_key)?,

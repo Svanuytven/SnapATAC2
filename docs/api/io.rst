@@ -25,3 +25,11 @@ AnnData IO
     concat
     get_write_options
     set_write_options
+
+Annotation IO
+~~~~~~~~~~~~~
+
+.. autosummary::
+    :toctree: _autosummary
+
+    read_gene_annotation

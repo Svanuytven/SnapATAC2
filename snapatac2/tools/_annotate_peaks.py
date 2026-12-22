@@ -190,10 +190,15 @@ def _annotate(peaks, genes, exons, tss, fasta, upstream: int, downstream: int):
     tss_positions = np.asarray(tss["position"], dtype=np.int64)
     tss_names = np.asarray(tss["name"], dtype=object)
 
-    nearest_gene = np.full(peaks.height, "", dtype=object)
+    # Null, not a sentinel, where there is nothing to measure to: a -1 reads as
+    # 1 bp from the gene, so `peaks.filter(pl.col("dist_to_gene_start") < 2000)`
+    # would select exactly the peaks whose distance is unknown.
+    nearest_gene = np.full(peaks.height, None, dtype=object)
     dist_to_gene = np.full(peaks.height, -1, dtype=np.int64)
-    nearest_tss = np.full(peaks.height, "", dtype=object)
+    known_gene = np.zeros(peaks.height, dtype=bool)
+    nearest_tss = np.full(peaks.height, None, dtype=object)
     dist_to_tss = np.full(peaks.height, -1, dtype=np.int64)
+    known_tss = np.zeros(peaks.height, dtype=bool)
     peak_type = np.full(peaks.height, "Distal", dtype=object)
 
     missing = set()
@@ -210,6 +215,7 @@ def _annotate(peaks, genes, exons, tss, fasta, upstream: int, downstream: int):
             idx, dist = _nearest(points, starts_1bp[sorted_rows])
             nearest_gene[here] = gene_names[sorted_rows[idx]]
             dist_to_gene[here] = dist
+            known_gene[here] = True
 
             in_gene = _covered(points, gene_starts[on_chrom], gene_ends[on_chrom])
             in_promoter = _covered(
@@ -230,6 +236,7 @@ def _annotate(peaks, genes, exons, tss, fasta, upstream: int, downstream: int):
             idx, dist = _nearest(points, tss_positions[sorted_rows])
             nearest_tss[here] = tss_names[sorted_rows[idx]]
             dist_to_tss[here] = dist
+            known_tss[here] = True
 
     if missing:
         logging.warning(
@@ -241,9 +248,9 @@ def _annotate(peaks, genes, exons, tss, fasta, upstream: int, downstream: int):
     return peaks.with_columns(
         pl.Series("peak_type", peak_type, dtype=pl.String),
         pl.Series("nearest_gene", nearest_gene, dtype=pl.String),
-        pl.Series("dist_to_gene_start", dist_to_gene),
+        pl.Series("dist_to_gene_start", np.where(known_gene, dist_to_gene, None)),
         pl.Series("nearest_tss", nearest_tss, dtype=pl.String),
-        pl.Series("dist_to_tss", dist_to_tss),
+        pl.Series("dist_to_tss", np.where(known_tss, dist_to_tss, None)),
         pl.Series("gc", _gc_fraction(peaks, fasta)),
     )
 
