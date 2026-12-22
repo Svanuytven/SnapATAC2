@@ -12,7 +12,7 @@
 
   - Fix `tl.spectral` with `sample_size` returning complex-valued embeddings with NumPy >= 2.5, which crashed on backed AnnData.
   - Fix `pl.coverage` counting fragments from every chromosome, not just the one the region is on, which gave the same track for the same window on any chromosome.
-  - Fix `tl.smooth`, which raised `TypeError` on every input because the arguments of its `isinstance` calls were swapped, and then multiplied the data by the diffusion operator from the right instead of the left. It now also accepts in-memory AnnData, and is listed in the API documentation.
+  - Fix `tl.macs3` with `n_jobs=1` leaving Python's global `tempfile.tempdir` pointing at the deleted temporary directory of the run, so that a second call in the same session, and anything else asking for a temporary file, failed with `FileNotFoundError`.
 
 ## Release 2.10.0 (released July 28, 2026)
 
