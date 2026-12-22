@@ -10,6 +10,7 @@ from hypothesis import given, settings, HealthCheck, strategies as st
 from hypothesis.extra.numpy import *
 from scipy.sparse import csr_matrix
 import scipy.sparse as ss
+import polars as pl
 import gzip
 
 from pytest import fixture
@@ -1005,3 +1006,245 @@ def test_resolve_reproducibility_rejects_bad_input(value, error, message):
     from snapatac2.tools._call_peaks import _resolve_reproducibility
     with pytest.raises(error, match=message):
         _resolve_reproducibility(value, 3)
+
+def _reproducible_fragments(tmp_path, file=None, n_cells=60, per_locus=14):
+    """Two groups of two samples, plus a locus only S1 carries, plus chrM.
+
+    Loci at 1 Mb and 2 Mb are in every cell, so both replicates of a group call
+    them. The locus at 3 Mb is only in S1's cells, so it is reproducible in one
+    replicate. chrM carries a pile in every cell, which is what `exclude_chroms`
+    is for.
+    """
+    rng = np.random.default_rng(0)
+    lines = []
+    for group in ("G1", "G2"):
+        for sample in ("S1", "S2"):
+            for cell in range(n_cells):
+                barcode = f"{group}{sample}{cell:04d}"
+                centres = [1_000_000, 2_000_000]
+                if sample == "S1":
+                    centres.append(3_000_000)
+                for centre in centres:
+                    for start in rng.normal(centre, 80, per_locus).astype(int):
+                        lines.append(f"chr1\t{start}\t{start + 120}\t{barcode}\t1\n")
+                for start in rng.normal(500_000, 80, per_locus).astype(int):
+                    lines.append(f"chrM\t{start}\t{start + 120}\t{barcode}\t1\n")
+    fragment_file = tmp_path / "repro.tsv"
+    fragment_file.write_text("".join(lines))
+    data = snap.pp.import_fragments(
+        str(fragment_file),
+        chrom_sizes={"chr1": 10_000_000, "chrM": 1_000_000},
+        file=file,
+        min_num_fragments=0,
+        sorted_by_barcode=False,
+    )
+    data.obs["group"] = [b[:2] for b in data.obs_names]
+    data.obs["sample"] = [b[2:4] for b in data.obs_names]
+    snap.tl.pseudobulk(
+        data, groupby="group", sample_key="sample", min_cells=20, max_fragments=None
+    )
+    return data
+
+@pytest.mark.parametrize("reproducibility,expected", [
+    (1, 3),            # every locus, including the one only S1 carries
+    (2, 2),            # ArchR's default: both replicates must agree
+    ("all", 2),
+    ("majority", 2),   # 2 // 2 + 1 = 2
+    (0.5, 3),          # ceil(0.5 * 2) = 1, so one replicate is enough
+])
+def test_reproducible_peaks_keeps_what_enough_replicates_agree_on(
+    tmp_path, reproducibility, expected
+):
+    data = _reproducible_fragments(tmp_path)
+    peaks = snap.tl.reproducible_peaks(
+        data, reproducibility=reproducibility, inplace=False, n_jobs=1,
+        tempdir=str(tmp_path),
+    )
+    assert sorted(peaks) == ["G1", "G2"]
+    for group, table in peaks.items():
+        assert table.height == expected, group
+        assert all(n >= (2 if expected == 2 else 1) for n in table["n_replicates"])
+
+@pytest.mark.parametrize("half_width,width", [(250, 501), (100, 201)])
+def test_reproducible_peaks_gives_fixed_width_peaks(tmp_path, half_width, width):
+    data = _reproducible_fragments(tmp_path)
+    table = snap.tl.reproducible_peaks(
+        data, half_width=half_width, inplace=False, n_jobs=1, tempdir=str(tmp_path),
+    )["G1"]
+    assert set((table["end"] - table["start"]).to_list()) == {width}
+    # And no two peaks of a group may overlap.
+    bounds = sorted(zip(table["start"], table["end"]))
+    assert all(a[1] <= b[0] for a, b in zip(bounds, bounds[1:]))
+
+def test_reproducible_peaks_leaves_out_the_excluded_chromosomes(tmp_path):
+    data = _reproducible_fragments(tmp_path)
+    default = snap.tl.reproducible_peaks(
+        data, reproducibility=1, inplace=False, n_jobs=1, tempdir=str(tmp_path),
+    )["G1"]
+    assert set(default["chrom"]) == {"chr1"}
+    kept = snap.tl.reproducible_peaks(
+        data, reproducibility=1, exclude_chroms=None, inplace=False, n_jobs=1,
+        tempdir=str(tmp_path),
+    )["G1"]
+    assert "chrM" in set(kept["chrom"])
+
+def test_reproducible_peaks_caps_each_group(tmp_path):
+    data = _reproducible_fragments(tmp_path)
+    assert snap.tl.reproducible_peaks(
+        data, reproducibility=1, max_peaks=2, inplace=False, n_jobs=1,
+        tempdir=str(tmp_path),
+    )["G1"].height == 2
+    # 120 cells in a group at 0.01 peaks per cell is a cap of 1.
+    assert snap.tl.reproducible_peaks(
+        data, reproducibility=1, peaks_per_cell=0.01, inplace=False, n_jobs=1,
+        tempdir=str(tmp_path),
+    )["G1"].height == 1
+
+def test_reproducible_peaks_skips_replicates_with_too_few_cells(tmp_path, caplog):
+    data = _reproducible_fragments(tmp_path)
+    with caplog.at_level("WARNING"):
+        with pytest.raises(ValueError, match="min_cells"):
+            snap.tl.reproducible_peaks(
+                data, min_cells=1000, inplace=False, n_jobs=1, tempdir=str(tmp_path),
+            )
+    assert "fewer than min_cells" in caplog.text
+
+def test_reproducible_peaks_writes_to_uns(tmp_path):
+    data = _reproducible_fragments(tmp_path)
+    assert snap.tl.reproducible_peaks(
+        data, reproducibility=1, n_jobs=1, tempdir=str(tmp_path)
+    ) is None
+    stored = data.uns["reproducible_peaks"]
+    assert sorted(stored) == ["G1", "G2"]
+    assert stored["G1"].shape[0] == 3
+
+def test_reproducible_peaks_needs_a_pseudobulk_result(tmp_path):
+    data = _pseudobulk_fragments(tmp_path)
+    with pytest.raises(KeyError, match="Run tl.pseudobulk first"):
+        snap.tl.reproducible_peaks(data, n_jobs=1, tempdir=str(tmp_path))
+
+@pytest.mark.parametrize("values,expected", [
+    # ArchR's .getQuantiles: trunc(rank(v)) / length(v), R/HiddenUtils.R:136.
+    ([10.0, 20.0, 30.0, 40.0], [0.25, 0.5, 0.75, 1.0]),
+    ([1.0, 2.0, 2.0, 3.0], [0.25, 0.5, 0.5, 1.0]),   # ties average, then truncate
+    ([5.0], [1.0]),
+    ([3.0, 1.0, 2.0], [1.0, 0.333, 0.667]),
+])
+def test_quantiles_match_archr(values, expected):
+    from snapatac2.tools._reproducible_peaks import _quantiles
+    np.testing.assert_allclose(_quantiles(np.array(values)), expected, atol=5e-4)
+
+@pytest.mark.parametrize("rank_by,expected", [
+    ("p_value", [1, 3, 4]),
+    ("quantile", [0, 3, 4]),
+])
+def test_nonoverlapping_peak_indices_ranks_by_the_named_column(rank_by, expected):
+    """The second pass ranks by quantile, which can pick the other peak."""
+    peaks = pl.DataFrame({
+        "chrom": ["chr1"] * 4 + ["chr2"],
+        "start": [1000, 1100, 5000, 5400, 1000],
+        "end": [1001, 1101, 5001, 5401, 1001],
+        "peak": [0] * 5,
+        "p_value": [5.0, 9.0, 3.0, 4.0, 1.0],
+        "quantile": [0.9, 0.1, 0.2, 0.8, 0.5],
+    })
+    assert sa.nonoverlapping_peak_indices(peaks, 250, rank_by) == expected
+    # Too narrow to overlap: everything survives, chromosomes kept apart.
+    assert sa.nonoverlapping_peak_indices(peaks, 10, rank_by) == [0, 1, 2, 3, 4]
+
+def test_nonoverlapping_peak_indices_reports_a_missing_column():
+    peaks = pl.DataFrame({"chrom": ["chr1"], "start": [1], "end": [2], "peak": [0]})
+    with pytest.raises(Exception, match="no column 'score'"):
+        sa.nonoverlapping_peak_indices(peaks, 250, "score")
+
+def test_merge_peaks_can_rank_by_a_quantile(tmp_path):
+    data = _reproducible_fragments(tmp_path)
+    peaks = snap.tl.reproducible_peaks(
+        data, reproducibility=1, inplace=False, n_jobs=1, tempdir=str(tmp_path),
+    )
+    chrom_sizes = {"chr1": 10_000_000, "chrM": 1_000_000}
+    merged = snap.tl.merge_peaks(peaks, chrom_sizes, rank_by="group_score_quantile")
+    assert list(merged.columns) == ["Peaks", "G1", "G2"]
+    # The three loci, each held by both groups except the S1-only one.
+    assert merged.height == 3
+    assert merged["G1"].sum() + merged["G2"].sum() >= 3
+    # The default path is untouched and still ranks by p-value.
+    assert snap.tl.merge_peaks(peaks, chrom_sizes).height == 3
+
+def test_macs3_selections_picks_the_named_groups(tmp_path):
+    """`selections` names groups, but was compared against label indices."""
+    data = _peak_calling_data(tmp_path)
+    peaks = snap.tl.macs3(
+        data, groupby="group", selections={"A"}, inplace=False, n_jobs=1,
+        tempdir=str(tmp_path),
+    )
+    assert sorted(peaks) == ["A"]
+    with pytest.raises(ValueError, match="no group that is in groupby"):
+        snap.tl.macs3(
+            data, groupby="group", selections={"nope"}, inplace=False, n_jobs=1,
+            tempdir=str(tmp_path),
+        )
+
+def test_macs3_drops_excluded_chromosomes_before_calling(tmp_path):
+    """The excluded reads must not count toward the background rate either."""
+    data = _reproducible_fragments(tmp_path)
+    # `nolambda` so the genome-wide background is what MACS3 uses: with the
+    # local lambda on, a dense peak's own neighbourhood sets the rate and the
+    # genome-wide one never comes into it.
+    kwargs = dict(
+        groupby="group", nolambda=True, inplace=False, n_jobs=1,
+        tempdir=str(tmp_path),
+    )
+    with_chrm = snap.tl.macs3(data, **kwargs)["G1"]
+    without = snap.tl.macs3(data, exclude_chroms=["chrM"], **kwargs)["G1"]
+    assert "chrM" in set(with_chrm["chrom"])
+    assert set(without["chrom"]) == {"chr1"}
+    # chrM holds a large share of the fragments, so dropping it changes the
+    # background and therefore the significance of the chr1 peaks. If the
+    # chromosome were filtered after calling, these would be identical.
+    before = sorted(with_chrm.filter(pl.col("chrom") == "chr1")["p_value"])
+    after = sorted(without["p_value"])
+    assert before != after
+
+@pytest.mark.parametrize("backed", [False, True])
+def test_reproducible_peaks_supports_backed_data(tmp_path, backed):
+    data = _reproducible_fragments(
+        tmp_path, file=str(tmp_path / "d.h5ad") if backed else None, n_cells=20
+    )
+    snap.tl.reproducible_peaks(
+        data, reproducibility=2, min_cells=10, n_jobs=1, tempdir=str(tmp_path)
+    )
+    stored = data.uns["reproducible_peaks"]
+    assert sorted(stored) == ["G1", "G2"]
+    # polars when backed, pandas in memory, as the rest of the package does.
+    assert all(v.shape[0] == 2 for v in stored.values())
+
+def test_reproducible_peaks_works_on_an_anndataset(tmp_path):
+    parts = []
+    for i, group in enumerate(["G1", "G2"]):
+        rng = np.random.default_rng(i)
+        lines = []
+        for cell in range(20):
+            for centre in (1_000_000, 2_000_000):
+                for start in rng.normal(centre, 80, 14).astype(int):
+                    lines.append(
+                        f"chr1\t{start}\t{start + 120}\t{group}{cell:04d}\t1\n"
+                    )
+        fragment_file = tmp_path / f"{group}.tsv"
+        fragment_file.write_text("".join(lines))
+        parts.append((
+            group,
+            snap.pp.import_fragments(
+                str(fragment_file), chrom_sizes={"chr1": 10_000_000},
+                file=str(tmp_path / f"{group}.h5ad"), min_num_fragments=0,
+                sorted_by_barcode=False,
+            ),
+        ))
+    data = snap.AnnDataSet(parts, filename=str(tmp_path / "ds.h5ads"))
+    data.obs["group"] = [b[:2] for b in data.obs_names]
+    # `sample` is the key AnnDataSet adds, so each part is one replicate.
+    snap.tl.pseudobulk(data, groupby="group", min_cells=10, max_fragments=None)
+    snap.tl.reproducible_peaks(
+        data, reproducibility=1, min_cells=5, n_jobs=1, tempdir=str(tmp_path)
+    )
+    assert sorted(data.uns["reproducible_peaks"]) == ["G1", "G2"]
