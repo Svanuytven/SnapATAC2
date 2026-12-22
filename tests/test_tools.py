@@ -299,53 +299,51 @@ def test_coverage_counts_insertions_in_bins(tmp_path):
     with pytest.raises(Exception):
         sa.get_coverage(data, "chr1:1000-1100", groups, 50, "rpkm")
 
-def _knn_distances(n=12, k=4, seed=0):
-    """A symmetric k-nearest-neighbour distance graph over points on a line."""
-    rng = np.random.default_rng(seed)
-    x = np.sort(rng.uniform(0, 10, n))
-    d = np.abs(x[:, None] - x[None, :])
-    rows = []
-    for i in range(n):
-        order = np.argsort(d[i])
-        keep = [j for j in order if j != i][:k]
-        row = np.zeros(n)
-        row[keep] = d[i, keep]
-        rows.append(row)
-    return csr_matrix(np.array(rows))
+def _peak_calling_data(tmp_path, n_cells=40, per_locus=12):
+    """Fragments piled at three loci per group, so MACS3 has something to call."""
+    rng = np.random.default_rng(0)
+    loci = {"A": [1_000_000, 2_000_000, 3_000_000], "B": [1_500_000, 2_500_000, 3_500_000]}
+    lines = []
+    for group, centres in loci.items():
+        for cell in range(n_cells):
+            barcode = f"{group}{cell:04d}"
+            for centre in centres:
+                for start in rng.normal(centre, 80, per_locus).astype(int):
+                    lines.append(f"chr1\t{start}\t{start + 120}\t{barcode}\t1\n")
+    fragment_file = tmp_path / "peaks.tsv"
+    fragment_file.write_text("".join(lines))
+    data = snap.pp.import_fragments(
+        str(fragment_file),
+        chrom_sizes={"chr1": 10_000_000},
+        min_num_fragments=0,
+        sorted_by_barcode=False,
+    )
+    data.obs["group"] = [b[0] for b in data.obs_names]
+    return data
 
-@pytest.mark.parametrize("as_key", [False, True])
-def test_smooth_diffuses_features_over_cells(as_key):
-    """tl.smooth must run, and must apply the operator to the cells, not the features.
+def test_macs3_restores_the_global_tempdir(tmp_path):
+    """tl.macs3 must leave `tempfile.tempdir` as it found it (defect 7).
 
-    The `isinstance` arguments were swapped, so every call raised TypeError, and
-    the product was `data * operator`, which is the wrong way round.
+    With `n_jobs=1` the worker runs in this process and set `tempfile.tempdir`
+    to the run's temporary directory, which is deleted when the call returns.
+    Everything that asked for a temporary file afterwards, the next call to
+    `tl.macs3` included, then failed with FileNotFoundError.
     """
-    from snapatac2.tools._smooth import make_diffuse_operator
+    import tempfile
 
-    distances = _knn_distances()
-    n = distances.shape[0]
-    rng = np.random.default_rng(1)
-    x = csr_matrix(rng.random((n, 5)))
+    data = _peak_calling_data(tmp_path)
+    before = tempfile.tempdir
 
-    adata = ad.AnnData(X=x.copy())
-    adata.obsp["distances"] = distances
+    first = snap.tl.macs3(data, groupby="group", n_jobs=1, inplace=False)
+    assert tempfile.tempdir == before, f"tempdir left as {tempfile.tempdir!r}"
+    assert set(first.keys()) == {"A", "B"}
 
-    out = snap.tl.smooth(adata, "distances" if as_key else distances, inplace=False)
-    out = np.asarray(out.todense() if ss.issparse(out) else out)
-
-    assert out.shape == (n, 5)
-    expected = make_diffuse_operator(distances) @ x
-    np.testing.assert_allclose(out, np.asarray(expected.todense()))
-
-    # The operator is row-stochastic, so cells that all carry the same values
-    # must come out unchanged. `data * operator` does not have this property.
-    same = np.tile(np.array([1.0, 2.0, 3.0, 4.0, 5.0]), (n, 1))
-    flat = ad.AnnData(X=csr_matrix(same))
-    flat.obsp["distances"] = distances
-    flat_out = snap.tl.smooth(flat, inplace=False)
-    flat_out = np.asarray(
-        flat_out.todense() if ss.issparse(flat_out) else flat_out)
-    np.testing.assert_allclose(flat_out, same)
+    # A temporary file must still be creatable, and a second call must work.
+    with tempfile.TemporaryDirectory():
+        pass
+    second = snap.tl.macs3(data, groupby="group", n_jobs=1, inplace=False)
+    assert set(second.keys()) == {"A", "B"}
+    assert tempfile.tempdir == before
 
 def test_smooth_inplace_and_bare_matrix():
     """`inplace=True` writes `.X`, and a bare sparse matrix is smoothed as given."""
@@ -393,6 +391,9 @@ def _archr_scenarios():
 
 # ArchR's replicate sizes that this implementation deliberately does not
 # reproduce. Both are explained in `tl.pseudobulk`'s `Differences from ArchR`.
+# Where the fork departs from ArchR, keyed by scenario: a list of sizes it must
+# produce instead, `None` where only the replicate count is comparable, or
+# ("balanced", n) where the sizes depend on the draw but must come out even.
 _EXPECTED_DEVIATIONS = {
     # ArchR counts a sample with exactly min_cells as passing but does not keep
     # it as a replicate, so S2 and S3 are merged into one of 80 cells.
@@ -400,6 +401,19 @@ _EXPECTED_DEVIATIONS = {
     # Drawing with replacement keeps the cells drawn at least once, and how many
     # that is depends on the generator. ArchR got 26 and 27 of 45.
     "very_few_cells_with_replacement": None,
+    # ArchR moves exactly min_cells cells out of the passing samples, so its
+    # replicates come out lopsided: 300 cells as 260 and 40, 120 as 80 and 40.
+    # The fork moves enough for them to come out even.
+    "single_sample_large": [150, 150],
+    "borrow_from_passing": [60, 60],
+    # Same rule with two passing samples and a third replicate to fill. How much
+    # each sample gives up depends on the draw, so only the balance is fixed.
+    # ArchR got 81, 79 and 40.
+    "min_replicates_3": ("balanced", 3),
+    # ArchR draws min_cells cells per replicate however many the group holds, so
+    # 300 unlabelled cells give two replicates of 40 and discard the other 220.
+    # The fork deals the cells out: disjoint replicates that use every cell.
+    "no_labels": [150, 150],
 }
 
 @pytest.mark.parametrize("scenario_name", [s["scenario"] for s in _archr_scenarios()[0]])
@@ -426,13 +440,21 @@ def test_pseudobulk_matches_the_archr_reference_scenarios(scenario_name):
         inplace=False,
     )
     ours = sorted(table["n_cells"])
-    expected = _EXPECTED_DEVIATIONS.get(scenario_name, sorted(archr_sizes[scenario_name]))
+    archr = sorted(archr_sizes[scenario_name])
+    expected = _EXPECTED_DEVIATIONS.get(scenario_name, archr)
     if expected is None:
         # Only the count of replicates is comparable for a draw with replacement.
-        assert len(ours) == len(archr_sizes[scenario_name])
+        assert len(ours) == len(archr)
         assert all(0 < n <= int(scenario["n_cells"]) for n in ours)
+    elif isinstance(expected, tuple):
+        _, n_replicates = expected
+        n_cells = int(scenario["n_cells"])
+        assert len(ours) == n_replicates, f"ArchR: {archr}"
+        assert sum(ours) == n_cells, f"ArchR: {archr}"
+        target = n_cells / n_replicates
+        assert max(abs(n - target) for n in ours) <= 0.15 * target, ours
     else:
-        assert ours == expected, f"ArchR: {sorted(archr_sizes[scenario_name])}"
+        assert ours == expected, f"ArchR: {archr}"
 
 def test_pseudobulk_same_seed_gives_the_same_replicates():
     counts = {"S1": 100, "S2": 30, "S3": 25}
@@ -633,3 +655,257 @@ def test_read_coverage_region_rejects_bad_input(tmp_path, region, bin_size, mess
 def test_read_coverage_region_reports_a_missing_file(tmp_path):
     with pytest.raises(Exception, match="could not open"):
         sa.read_coverage_region([str(tmp_path / "nope.bw")], "chr1:0-100", 10)
+
+def _knn_distances(n=12, k=4, seed=0):
+    """A symmetric k-nearest-neighbour distance graph over points on a line."""
+    rng = np.random.default_rng(seed)
+    x = np.sort(rng.uniform(0, 10, n))
+    d = np.abs(x[:, None] - x[None, :])
+    rows = []
+    for i in range(n):
+        order = np.argsort(d[i])
+        keep = [j for j in order if j != i][:k]
+        row = np.zeros(n)
+        row[keep] = d[i, keep]
+        rows.append(row)
+    return csr_matrix(np.array(rows))
+
+@pytest.mark.parametrize("as_key", [False, True])
+def test_smooth_diffuses_features_over_cells(as_key):
+    """tl.smooth must run, and must apply the operator to the cells, not the features.
+
+    The `isinstance` arguments were swapped, so every call raised TypeError, and
+    the product was `data * operator`, which is the wrong way round.
+    """
+    from snapatac2.tools._smooth import make_diffuse_operator
+
+    distances = _knn_distances()
+    n = distances.shape[0]
+    rng = np.random.default_rng(1)
+    x = csr_matrix(rng.random((n, 5)))
+
+    adata = ad.AnnData(X=x.copy())
+    adata.obsp["distances"] = distances
+
+    out = snap.tl.smooth(adata, "distances" if as_key else distances, inplace=False)
+    out = np.asarray(out.todense() if ss.issparse(out) else out)
+
+    assert out.shape == (n, 5)
+    expected = make_diffuse_operator(distances) @ x
+    np.testing.assert_allclose(out, np.asarray(expected.todense()))
+
+    # The operator is row-stochastic, so cells that all carry the same values
+    # must come out unchanged. `data * operator` does not have this property.
+    same = np.tile(np.array([1.0, 2.0, 3.0, 4.0, 5.0]), (n, 1))
+    flat = ad.AnnData(X=csr_matrix(same))
+    flat.obsp["distances"] = distances
+    flat_out = snap.tl.smooth(flat, inplace=False)
+    flat_out = np.asarray(
+        flat_out.todense() if ss.issparse(flat_out) else flat_out)
+    np.testing.assert_allclose(flat_out, same)
+
+_TEST_MEME = """MEME version 4
+
+ALPHABET= ACGT
+
+strands: + -
+
+Background letter frequencies
+A 0.25 C 0.25 G 0.25 T 0.25
+
+MOTIF ACGTACGT_test
+letter-probability matrix: alength= 4 w= 8 nsites= 20 E= 0
+ 0.97 0.01 0.01 0.01
+ 0.01 0.97 0.01 0.01
+ 0.01 0.01 0.97 0.01
+ 0.01 0.01 0.01 0.97
+ 0.97 0.01 0.01 0.01
+ 0.01 0.97 0.01 0.01
+ 0.01 0.01 0.97 0.01
+ 0.01 0.01 0.01 0.97
+"""
+
+def test_motif_test_pvalue_includes_the_observed_count(tmp_path):
+    """The enrichment p-value must be P(X >= k), not P(X > k) (defect 4).
+
+    `statrs`' `sf(x)` is P(X > x), so the reported p-value left out the observed
+    count itself and was too small by one term of the binomial.
+    """
+    from scipy.stats import binom
+
+    meme = tmp_path / "test.meme"
+    meme.write_text(_TEST_MEME)
+    scanner = snap.read_motifs(str(meme))[0].with_nucl_prob()
+
+    hit = "TTTTACGTACGTTTTT"
+    miss = "TTTTTTTTTTTTTTTT"
+    assert scanner.exist(hit, 1e-4, True) and not scanner.exist(miss, 1e-4, True)
+
+    # 2 of 10 background sequences carry the motif, so p = 0.2.
+    test = scanner.with_background([hit] * 2 + [miss] * 8, 1e-4)
+
+    log_fc, pval = test.test([hit] * 5 + [miss] * 5)
+    assert log_fc == pytest.approx(np.log2((5 / 10) / 0.2))
+    assert pval == pytest.approx(binom.sf(4, 10, 0.2))      # P(X >= 5) = 0.032793
+    assert pval != pytest.approx(binom.sf(5, 10, 0.2))      # P(X > 5)  = 0.006369
+
+    # Depletion keeps the lower tail, which was already P(X <= k).
+    log_fc, pval = test.test([miss] * 10)
+    assert log_fc == -np.inf
+    assert pval == pytest.approx(binom.cdf(0, 10, 0.2))
+
+    # Every sequence carrying the motif must give the smallest possible p-value,
+    # P(X >= n), not P(X > n), which is 0.
+    log_fc, pval = test.test([hit] * 10)
+    assert pval == pytest.approx(binom.sf(9, 10, 0.2))
+    assert pval > 0
+
+_MEME_BODY = " 0.7 0.1 0.1 0.1\n 0.1 0.7 0.1 0.1\n"
+
+def _meme_file(path, header, body=_MEME_BODY):
+    """Write a minimal MEME file with one motif whose matrix line is `header`."""
+    path.write_text(
+        "MEME version 4\n\nALPHABET= ACGT\n\n"
+        "Background letter frequencies\nA 0.25 C 0.25 G 0.25 T 0.25\n\n"
+        f"{header}\n{body}"
+    )
+    return str(path)
+
+@pytest.mark.parametrize("name,fields", [
+    # Only `w=` is required on the matrix line; every other field is optional,
+    # so each line below belongs to a valid file.
+    ("plain", "alength= 4 w= 2 nsites= 20 E= 0"),
+    ("no_nsites", "alength= 4 w= 2"),
+    ("no_nsites_but_an_e", "alength= 4 w= 2 E= 1e-9"),
+    ("only_a_width", "w=2"),
+    # A motif is started by the token MOTIF, not by those letters anywhere in a line.
+    ("A_MOTIF_IN_THE_NAME", "alength= 4 w= 2 nsites= 20 E= 0"),
+])
+def test_read_motifs_accepts_valid_meme_files(tmp_path, name, fields):
+    header = f"MOTIF {name}\nletter-probability matrix: {fields}"
+    motifs = snap.read_motifs(_meme_file(tmp_path / "m.meme", header))
+    assert len(motifs) == 1
+    assert motifs[0].id == name
+    # The matrix itself was read, so the motif has information content.
+    assert motifs[0].info_content() > 0
+
+def test_read_motifs_reads_the_optional_second_name(tmp_path):
+    header = "MOTIF primary_id alternate_name\nletter-probability matrix: alength= 4 w= 2"
+    motif = snap.read_motifs(_meme_file(tmp_path / "m.meme", header))[0]
+    assert motif.id == "primary_id"
+    assert motif.name == "alternate_name"
+
+@pytest.mark.parametrize("header,body,expected", [
+    ("MOTIF truncated\nletter-probability matrix: alength= 4 w= 3", _MEME_BODY, "2 rows"),
+    ("MOTIF no_width\nletter-probability matrix: alength= 4 nsites= 20", _MEME_BODY, "w="),
+    ("MOTIF three_columns\nletter-probability matrix: alength= 4 w= 1", " 0.7 0.1 0.2\n", "found 3"),
+    ("MOTIF no_matrix", "", "no letter-probability matrix"),
+])
+def test_read_motifs_raises_instead_of_panicking(tmp_path, header, body, expected):
+    """A file this parser cannot read must raise, not abort the interpreter."""
+    with pytest.raises(Exception) as excinfo:
+        snap.read_motifs(_meme_file(tmp_path / "m.meme", header, body))
+    message = str(excinfo.value)
+    assert expected in message, message
+    assert type(excinfo.value).__name__ != "PanicException", message
+
+def test_read_motifs_reports_a_missing_file(tmp_path):
+    with pytest.raises(Exception) as excinfo:
+        snap.read_motifs(str(tmp_path / "does_not_exist.meme"))
+    assert "could not read motif file" in str(excinfo.value)
+
+def _distance_graph(neighbors: dict[int, dict[int, float]], n: int):
+    """Build an n x n CSR distance graph from {cell: {neighbor: distance}}.
+
+    Zero distances are kept as explicit entries, as `pp.knn` stores them for
+    cells that share an embedding.
+    """
+    data, indices, indptr = [], [], [0]
+    for i in range(n):
+        for j, d in sorted(neighbors.get(i, {}).items()):
+            indices.append(j)
+            data.append(d)
+        indptr.append(len(indices))
+    return csr_matrix(
+        (np.array(data, dtype=np.float64), np.array(indices), np.array(indptr)),
+        shape=(n, n),
+    )
+
+def test_markov_matrix_kernel_width_follows_the_nearest_neighbors():
+    """A row with two neighbors must take its width from the near one.
+
+    `ka` was `int(nnz / 3)`, which is 0 below three neighbors, and
+    `sort(row)[ka - 1]` then wrapped round to the farthest neighbor.
+    """
+    from snapatac2.tools._smooth import make_markov_matrix
+    graph = _distance_graph({0: {1: 1.0, 2: 4.0}, 1: {0: 1.0, 2: 3.0}, 2: {1: 3.0}}, 3)
+    m = np.asarray(make_markov_matrix(graph).todense())
+    # With sigma at the near neighbor, the far one weighs exp(-16); with sigma
+    # at the far neighbor it weighs exp(-1), which survives normalization.
+    assert m[0, 2] < 1e-5, m[0, 2]
+    assert np.allclose(m.sum(axis=1), 1.0)
+
+def test_markov_matrix_survives_cells_that_share_an_embedding():
+    """Neighbors at distance 0 made sigma 0, and 0 / 0 put nan in the row."""
+    from snapatac2.tools._smooth import make_markov_matrix
+    # Cell 0 has six neighbors, so ka is 2 and the 2nd nearest is at distance 0.
+    neighbors = {0: {1: 0.0, 2: 0.0, 3: 1.0, 4: 2.0, 5: 3.0, 6: 4.0}}
+    for i in range(1, 7):
+        neighbors[i] = {0: neighbors[0][i], (i % 6) + 1: 1.0 + i}
+    m = make_markov_matrix(_distance_graph(neighbors, 7))
+    assert np.isfinite(m.data).all(), "nan or inf in the operator"
+    assert np.allclose(np.ravel(m.sum(axis=1)), 1.0)
+    # The two neighbors sitting on top of cell 0 must not be weighed below the
+    # ones a whole unit away.
+    row = np.asarray(m[0].todense()).ravel()
+    assert row[1] > row[3] and row[2] > row[3], row
+
+def test_markov_matrix_gives_equal_weights_when_every_neighbor_coincides(caplog):
+    from snapatac2.tools._smooth import make_markov_matrix
+    graph = _distance_graph({0: {1: 0.0, 2: 0.0}, 1: {0: 0.0, 2: 1.0}, 2: {1: 1.0}}, 3)
+    with caplog.at_level("WARNING"):
+        m = np.asarray(make_markov_matrix(graph).todense())
+    assert "distance 0" in caplog.text
+    assert np.isfinite(m).all()
+    assert np.allclose(m.sum(axis=1), 1.0)
+
+def test_markov_matrix_rejects_an_isolated_cell():
+    from snapatac2.tools._smooth import make_markov_matrix
+    graph = _distance_graph({0: {2: 1.0}, 2: {0: 1.0}}, 3)
+    with pytest.raises(ValueError, match="cell 1 has no neighbors"):
+        make_markov_matrix(graph)
+
+def test_markov_matrix_rejects_a_ka_below_one():
+    from snapatac2.tools._smooth import make_markov_matrix
+    graph = _distance_graph({0: {1: 1.0}, 1: {0: 1.0}}, 2)
+    with pytest.raises(ValueError, match="ka must be at least 1"):
+        make_markov_matrix(graph, ka=0)
+
+def test_pseudobulk_uses_every_cell_when_samples_are_ignored():
+    """With no usable samples, replicates must be disjoint and cover the group.
+
+    ArchR draws `min_cells` cells per replicate however many the group holds
+    (`R/GroupCoverages.R` line 557), so most of a large cluster is discarded.
+    """
+    adata = _labelled_adata({"S1": 1000})
+    table = snap.tl.pseudobulk(adata, groupby="group", sample_key=None,
+                               min_cells=40, min_replicates=2, max_cells=10_000,
+                               max_fragments=None, inplace=False)
+    assert sorted(table["n_cells"]) == [500, 500]
+
+    adata = _labelled_adata({"S1": 1000})
+    snap.tl.pseudobulk(adata, groupby="group", sample_key=None, min_cells=40,
+                       min_replicates=3, max_cells=10_000, max_fragments=None)
+    membership = adata.obsm["pseudobulk"]
+    # Disjoint: no cell in two replicates. Complete: no cell in none.
+    assert list(np.ravel(membership.sum(axis=1))) == [1] * adata.n_obs
+    assert sorted(adata.uns["pseudobulk"]["n_cells"]) == [333, 333, 334]
+
+def test_pseudobulk_still_overlaps_when_the_cells_run_out():
+    """Below min_cells * min_replicates the replicates have to share cells."""
+    adata = _labelled_adata({"S1": 60})
+    snap.tl.pseudobulk(adata, groupby="group", sample_key=None, min_cells=40,
+                       min_replicates=2, max_fragments=None)
+    table, membership = adata.uns["pseudobulk"], adata.obsm["pseudobulk"]
+    assert sorted(table["n_cells"]) == [40, 40]
+    assert membership.sum() == 80 and membership.shape[0] == 60

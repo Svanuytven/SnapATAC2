@@ -117,6 +117,16 @@ def pseudobulk(
     - Replicates are named `<sample>`, `Merged<i>` or `Resampled<i>`, and the
       `kind` column says which. ArchR names them after the sample, `Other`,
       `Rep<i>` or a bare number, depending on which rule fired.
+    - A group with enough cells for `min_replicates` replicates of `min_cells`
+      but no usable samples gets disjoint replicates of equal size, covering
+      every cell. ArchR draws `min_cells` cells per replicate however many the
+      group holds, with `length(cells) * sampleRatio` commented out beside the
+      call (`R/GroupCoverages.R`, line 557), so a 10,000-cell group gets two
+      replicates of 40 cells and the rest is discarded.
+    - When cells have to be moved out of the passing samples, enough are moved
+      for every replicate to come out the same size. ArchR moves exactly
+      `min_cells` per missing replicate, so one sample of 300 cells becomes
+      replicates of 260 and 40.
     - Randomness comes from `random_state`. ArchR's `.leastOverlapCells` calls
       `set.seed(1)`, which resets the global generator of the R session.
     - Of the draws that overlap, the one whose *closest* two replicates are
@@ -314,24 +324,33 @@ def _assign_replicates(
                 replicates.append((f"Merged{i + 1}", _MERGED, piece))
     else:
         # Not even the leftovers can fill the missing replicates, so move cells
-        # out of the passing samples into one more replicate. The cells move:
-        # they leave the sample they came from.
-        needed = min_cells * (min_replicates - n_passing) - leftover.size
+        # out of the passing samples. The cells move: they leave the sample
+        # they came from.
+        #
+        # ArchR moves exactly `minCells` cells per missing replicate, which
+        # leaves one sample of 300 cells as replicates of 260 and 40. Move
+        # enough for every replicate to come out the same size instead, because
+        # a peak call on 40 cells and one on 260 are not comparable. Drawing
+        # from the pooled cells takes from each passing sample in proportion to
+        # its size, so the samples that stay also land near that size.
+        n_missing = min_replicates - n_passing
+        target = n_cells // min_replicates
+        needed = max(0, target * n_missing - leftover.size)
         pool = (
             np.concatenate([members for _, _, members in replicates])
             if replicates
             else np.empty(0, dtype=cells.dtype)
         )
         moved = rng.choice(pool, size=min(needed, pool.size), replace=False)
-        stays = np.isin(cells, moved, invert=True)
-        kept = cells[stays]
+        kept = cells[np.isin(cells, moved, invert=True)]
         replicates = [
             (name, kind, members[np.isin(members, kept)])
             for name, kind, members in replicates
         ]
-        replicates.append(
-            ("Merged1", _MERGED, np.concatenate([leftover, moved]))
-        )
+        filling = rng.permutation(np.concatenate([leftover, moved]))
+        for i, piece in enumerate(np.array_split(filling, n_missing)):
+            if piece.size:
+                replicates.append((f"Merged{i + 1}", _MERGED, np.sort(piece)))
     return replicates
 
 
@@ -346,13 +365,28 @@ def _overlapping_replicates(
     rng: np.random.Generator,
     iterations: int = 100,
 ) -> list[tuple[str, str, np.ndarray]]:
-    """Draw replicates that overlap as little as they can.
+    """Split the cells into replicates, overlapping only where they must.
 
-    Reached when a group has too few cells to give each replicate its own, or
-    when samples are ignored. Below `min_cells / sample_ratio` cells the draws
-    are made with replacement, which leaves each replicate with the cells drawn
-    at least once, so fewer than `min_cells` of them.
+    Reached when samples are ignored, or when a group has too few cells to give
+    each replicate its own. With enough cells for `min_replicates` replicates of
+    `min_cells`, the cells are shuffled and dealt out, so the replicates are
+    disjoint and every cell is used. Below that the draws overlap, and below
+    `min_cells / sample_ratio` cells they are made with replacement, which
+    leaves each replicate with the cells drawn at least once, so fewer than
+    `min_cells` of them.
     """
+    if cells.size >= min_cells * min_replicates:
+        # ArchR draws `min_cells` cells per replicate here whatever the group
+        # holds, with `length(cells) * sampleRatio` commented out beside the
+        # call (`R/GroupCoverages.R`, line 557), so a 10,000-cell group still
+        # gets two replicates of 40 and the rest is discarded. Deal the cells
+        # out instead: disjoint replicates of equal size that use all of them.
+        shuffled = rng.permutation(cells)
+        return [
+            (f"Resampled{i + 1}", _RESAMPLED, np.sort(piece))
+            for i, piece in enumerate(np.array_split(shuffled, min_replicates))
+        ]
+
     with_replacement = cells.size < min_cells / sample_ratio
     if with_replacement and not allow_resampling:
         logging.warning(
