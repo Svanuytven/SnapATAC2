@@ -28,8 +28,9 @@ _MAX_BLOCK = 2**25
 
 _LAYERS = ("log2fc", "lfc_se", "stat", "pvalue", "fdr", "base_mean")
 
-# Columns of each group's sample table in `uns["samples"]`.
-_SAMPLE_COLUMNS = ("condition", "n_cells", "total_counts", "size_factor", "used")
+# Columns of the sample table in `uns["samples"]`, besides the covariates,
+# which may therefore not take these names.
+_SAMPLE_COLUMNS = ("group", "sample", "condition", "n_cells", "total_counts", "size_factor", "used")
 
 
 def diff_pseudobulk(
@@ -59,7 +60,8 @@ def diff_pseudobulk(
     from those of another.
 
     The cells are summed in Rust in one pass over `adata.X` per batch of
-    groups, so a backed AnnData or an AnnDataSet is never loaded whole. The
+    groups, so a backed AnnData or an AnnDataSet is never loaded whole; an
+    AnnData opened in anndata's own backed mode is summed in blocks of rows. The
     test runs in PyDESeq2, an optional dependency: install it with
     `pip install snapatac2[deseq2]`.
 
@@ -105,7 +107,8 @@ def diff_pseudobulk(
         Keys of `adata.obs` with sample-level variables to adjust for, such as
         a donor in a paired design or a batch. Each must take one value per
         sample. Numeric columns enter the design as numbers, centred and
-        scaled; other columns enter it as levels.
+        scaled; other columns enter it as levels. A covariate may not be named
+        after a column of `uns["samples"]`.
     min_cells
         Fewest cells a sample must have in a group to enter that group's test.
         10 is muscat's default (`pbDS`).
@@ -144,9 +147,10 @@ def diff_pseudobulk(
         `obs` holds `n_tested` and `n_reference`, the samples of each
         condition in the group's test; `n_cells`, the cells summed; and
         `n_features`, the features that passed `min_count`.
-        `uns["samples"][group]` is a table of the group's samples: their
-        condition, covariates, number of cells, total counts and size factor,
-        and `used`, whether they entered the test. `uns["params"]` records the
+        `uns["samples"]` is a table with a row for each group and each sample
+        with cells in it: `group`, `sample`, `condition`, the covariates,
+        `n_cells`, `total_counts`, `size_factor`, and `used`, whether the
+        sample entered the group's test. `uns["params"]` records the
         arguments, the design and PyDESeq2's version.
 
     Raises
@@ -159,9 +163,9 @@ def diff_pseudobulk(
     ValueError
         If `contrast` does not name two different levels that some sample has,
         `condition` or a covariate varies within a sample, a covariate is
-        missing for a sample or is confounded with the condition, `adata.X`
-        does not hold counts, a group in `groups` has no cells, or an argument
-        is out of range.
+        missing for a sample, is confounded with the condition or takes the
+        name of a column of `uns["samples"]`, `adata.X` does not hold counts,
+        a group in `groups` has no cells, or an argument is out of range.
     TypeError
         If `adata.X` is a sparse matrix in a format other than CSR.
 
@@ -183,6 +187,11 @@ def diff_pseudobulk(
       trend cannot be fitted, DESeq2 substitutes a local regression and
       PyDESeq2 a constant, so the local regression is used here; it is
       PyDESeq2's, which approximates R's `locfit`.
+    - Where every feature tested has a zero in some sample, R's DESeq2 stops,
+      and PyDESeq2 estimates the size factors iteratively instead, as DESeq2
+      does when asked (`estimateSizeFactors(type = "iterate")`). That is kept.
+      A sample with no counts at all in the features tested cannot be
+      normalized either way, so its group gets a row of NaN and a warning.
 
     See Also
     --------
@@ -245,11 +254,14 @@ def diff_pseudobulk(
         if groupby is None
         else _labels(adata, groupby, "groupby")
     )
+    # Covariates go by internal names (`cov0`, ...), so that no name a user
+    # gives can overwrite a column of the tables below.
+    terms = [f"cov{j}" for j in range(len(covariates))]
     numeric = {}
     cells = pd.DataFrame({"sample": sample, "condition": cond})
-    for key in covariates:
-        cells[key], numeric[key] = _covariate(adata, key)
-    info = _sample_table(cells, covariates, tested, reference)
+    for term, key in zip(terms, covariates):
+        cells[term], numeric[term] = _covariate(adata, key)
+    info = _sample_table(cells, dict(zip(terms, covariates)), tested, reference)
 
     used = _isin(cond, {tested, reference}) & _isin(sample, set(info.index)) & _isin(group, None)
     present = sorted(set(group[used]), key=_natural_key)
@@ -259,7 +271,7 @@ def diff_pseudobulk(
     used &= _isin(group, set(groups))
 
     design, reduced = _design(covariates, condition)
-    if not _full_rank(_metadata(info, covariates, numeric, tested), design["internal"]):
+    if not _full_rank(_metadata(info, terms, numeric, tested), design["internal"]):
         raise ValueError(
             f"The design {design['shown']} is not of full rank over the samples of "
             "the contrast: a covariate is confounded with the condition or with "
@@ -274,13 +286,13 @@ def diff_pseudobulk(
     plans = {}
     for g in groups:
         plans[g] = _plan_group(
-            g, n_cells.loc[g], info, covariates, numeric, tested, design, reduced,
+            g, n_cells.loc[g], info, terms, numeric, tested, design, reduced,
             min_cells, min_samples,
         )
 
     layers = {name: np.full((len(groups), adata.n_vars), np.nan) for name in _LAYERS}
     row_of = {g: i for i, g in enumerate(groups)}
-    sample_tables, n_features = {}, dict.fromkeys(groups, 0)
+    n_features = dict.fromkeys(groups, 0)
     runnable = [g for g in groups if plans[g]["meta"] is not None]
     for batch in _batches(runnable, plans, adata.n_vars):
         sums, rows = _sum_cells(adata, group, sample, used, batch, plans)
@@ -294,8 +306,6 @@ def diff_pseudobulk(
             plan["table"].loc[plan["kept"], "total_counts"] = counts.sum(axis=1)
             plan["table"].loc[plan["kept"], "size_factor"] = out["size_factors"]
         del sums
-    for g in groups:
-        sample_tables[g] = plans[g]["table"]
 
     obs = pd.DataFrame(
         {
@@ -308,7 +318,9 @@ def diff_pseudobulk(
     )
     var = pd.DataFrame(index=pd.Index(np.asarray(adata.var_names, dtype=str)))
     result = AnnData(obs=obs, var=var, layers=layers)
-    result.uns["samples"] = sample_tables
+    # One long table rather than a table per group: a group name such as
+    # "NK/T" cannot be a key of `uns` in an h5ad file.
+    result.uns["samples"] = _long_table(plans, groups, dict(zip(terms, covariates)))
     result.uns["params"] = {
         "condition": condition,
         "tested": tested,
@@ -399,12 +411,13 @@ def _covariate(adata, key: str) -> tuple[np.ndarray, bool]:
     return _group_labels(adata, values), False
 
 
-def _sample_table(cells: pd.DataFrame, covariates, tested, reference) -> pd.DataFrame:
+def _sample_table(cells: pd.DataFrame, covariates: dict, tested, reference) -> pd.DataFrame:
     """The condition and covariates of each sample in the contrast, one row per
     sample, in natural order.
 
     A sample's cells must agree on its condition and covariates: a missing value
     counts as a value of its own, so a sample half labelled is refused too.
+    `covariates` maps the covariates' columns in `cells` to their names.
     """
     cells = cells[cells["sample"].notna()]
     if cells.empty:
@@ -416,7 +429,7 @@ def _sample_table(cells: pd.DataFrame, covariates, tested, reference) -> pd.Data
         if len(bad):
             s = bad[0]
             seen = sorted({str(v) for v in cells.loc[cells["sample"] == s, col]})
-            what = "condition" if col == "condition" else f"covariate {col!r}"
+            what = "condition" if col == "condition" else f"covariate {covariates[col]!r}"
             raise ValueError(
                 f"The {what} must take one value per sample, but sample {s!r} has {seen}."
             )
@@ -429,8 +442,8 @@ def _sample_table(cells: pd.DataFrame, covariates, tested, reference) -> pd.Data
                 f"{sorted(levels, key=_natural_key)}."
             )
     info = info[info["condition"].isin([tested, reference])]
-    for key in covariates:
-        missing = info.index[pd.isna(info[key])]
+    for col, key in covariates.items():
+        missing = info.index[pd.isna(info[col])]
         if len(missing):
             raise ValueError(f"covariate {key!r} is missing for sample {missing[0]!r}.")
     info.index = info.index.astype(str)
@@ -456,22 +469,23 @@ def _design(covariates, condition):
     return design, reduced
 
 
-def _metadata(info, covariates, numeric, tested) -> pd.DataFrame:
-    """PyDESeq2's sample metadata for the samples of `info`."""
+def _metadata(info, terms, numeric, tested) -> pd.DataFrame:
+    """PyDESeq2's sample metadata for the samples of `info`, whose covariates
+    are the columns `terms`."""
     meta = pd.DataFrame(index=[f"s{i}" for i in range(len(info))])
     is_tested = (info["condition"] == tested).to_numpy()
     meta["condition"] = pd.Categorical(
         np.where(is_tested, "tested", "reference"), categories=["reference", "tested"]
     )
-    for j, key in enumerate(covariates):
-        v = info[key].to_numpy()
-        if numeric[key]:
+    for term in terms:
+        v = info[term].to_numpy()
+        if numeric[term]:
             v = v.astype(float)
             sd = v.std()
             v = (v - v.mean()) / sd if sd > 0 else v - v.mean()
         else:
             v = pd.Categorical([str(x) for x in v])
-        meta[f"cov{j}"] = v
+        meta[term] = v
     return meta
 
 
@@ -486,12 +500,12 @@ def _full_rank(meta: pd.DataFrame, design: str, need_residual: bool = False) -> 
 
 
 def _plan_group(
-    g, n_cells, info, covariates, numeric, tested, design, reduced, min_cells, min_samples,
+    g, n_cells, info, terms, numeric, tested, design, reduced, min_cells, min_samples,
 ):
     """Which of a group's samples enter its test, or why the group is skipped."""
     n_cells = n_cells.reindex(info.index).fillna(0).astype(int)
     present = n_cells.index[n_cells > 0]
-    table = info.loc[present, ["condition", *covariates]].copy()
+    table = info.loc[present, ["condition", *terms]].copy()
     table["n_cells"] = n_cells[present].to_numpy()
     table["total_counts"] = np.nan
     table["size_factor"] = np.nan
@@ -514,7 +528,7 @@ def _plan_group(
             g, plan["n_tested"], tested, plan["n_reference"], min_cells, min_samples,
         )
         return plan
-    meta = _metadata(info.loc[kept], covariates, numeric, tested)
+    meta = _metadata(info.loc[kept], terms, numeric, tested)
     if not _full_rank(meta, design["internal"], need_residual=True):
         logging.warning(
             "Group %s: with only its samples of %d or more cells, the design is not "
@@ -558,15 +572,18 @@ def _sum_cells(adata, group, sample, used, batch, plans):
         pair_of.get((g, s)) if u else None
         for g, s, u in zip(group.tolist(), sample.tolist(), used.tolist())
     ]
-    try:
-        names, mat = internal.aggregate_x(adata, labels)
-    except BaseException as e:  # a Rust panic is a BaseException
-        if type(e).__name__ == "PanicException":
-            raise TypeError(
-                f"adata.X could not be read for summing ({e}); it must be a CSR or "
-                "dense count matrix."
-            ) from None
-        raise
+    if isinstance(adata, AnnData) and adata.isbacked:
+        names, mat = _sum_blocks(adata, labels, len(pair_of))
+    else:
+        try:
+            names, mat = internal.aggregate_x(adata, labels)
+        except BaseException as e:  # a Rust panic is a BaseException
+            if type(e).__name__ == "PanicException":
+                raise TypeError(
+                    f"adata.X could not be read for summing ({e}); it must be a CSR or "
+                    "dense count matrix."
+                ) from None
+            raise
     for r in mat:  # row by row, so the check costs no copy of the sums
         if (r < 0).any() or (r != np.floor(r)).any():
             raise ValueError(
@@ -578,12 +595,54 @@ def _sum_cells(adata, group, sample, used, batch, plans):
     return mat, rows
 
 
+def _sum_blocks(adata, labels, n_labels):
+    """Sum rows by label, a block of rows at a time, for an AnnData in anndata's
+    own backed mode, whose X the Rust reader cannot open. Labels are the
+    numbers `"0"` to `n_labels - 1`, or None for rows left out."""
+    codes = np.array([-1 if x is None else int(x) for x in labels], dtype=np.int64)
+    sums = np.zeros((n_labels, adata.n_vars))
+    step = max(1, _MAX_BLOCK // max(adata.n_vars, 1))
+    for block, start, end in adata.chunked_X(step):
+        code = codes[start:end]
+        rows = np.flatnonzero(code >= 0)
+        if rows.size:
+            onehot = sp.csr_matrix(
+                (np.ones(rows.size), (code[rows], rows)), shape=(n_labels, end - start)
+            )
+            part = onehot @ block
+            sums += part.toarray() if sp.issparse(part) else np.asarray(part)
+    return [str(i) for i in range(n_labels)], sums
+
+
+def _long_table(plans, groups, names: dict) -> pd.DataFrame:
+    """Every group's sample table in one, with the covariates under their names."""
+    parts = []
+    for g in groups:
+        table = plans[g]["table"].rename(columns=names)
+        table.insert(0, "sample", table.index.to_numpy())
+        table.insert(0, "group", g)
+        parts.append(table)
+    out = pd.concat(parts, ignore_index=True)
+    out.index = out.index.astype(str)
+    return out
+
+
 def _test_group(counts, plan, min_count, n_jobs, deseq) -> dict:
     """DESeq2's likelihood ratio test of one group's summed counts."""
     meta = plan["meta"]
     smaller = min(plan["n_tested"], plan["n_reference"])
     keep = np.flatnonzero((counts >= min_count).sum(axis=0) >= smaller)
     out = {"keep": keep, "n_features": int(keep.size), "size_factors": np.nan}
+    empty = plan["kept"][counts[:, keep].sum(axis=1) == 0]
+    if keep.size and len(empty):
+        logging.warning(
+            "Group %s: sample(s) %s have no counts in the features tested, so their "
+            "size factors cannot be estimated and the group's row is NaN. Leave "
+            "them out, for example by filtering their cells.",
+            plan["name"], ", ".join(map(str, empty)),
+        )
+        keep = keep[:0]
+        out["keep"] = keep
     if keep.size == 0:
         for name in _LAYERS:
             out[name] = np.empty(0)

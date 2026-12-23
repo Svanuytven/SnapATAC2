@@ -72,6 +72,13 @@ def _assert_same(result, expected):
     for name in LAYERS:
         np.testing.assert_array_equal(result.layers[name], expected.layers[name], err_msg=name)
     pd.testing.assert_frame_equal(result.obs, expected.obs)
+    pd.testing.assert_frame_equal(result.uns["samples"], expected.uns["samples"])
+
+
+def _samples(result, group):
+    """The rows of `uns["samples"]` for one group, indexed by sample."""
+    table = result.uns["samples"]
+    return table[table["group"] == group].drop(columns="group").set_index("sample")
 
 
 @pytest.fixture(scope="module")
@@ -114,7 +121,7 @@ def test_size_factors_and_totals_equal_r(against_r, run):
     rounding, so the sums reach the test whole."""
     result, _, _ = against_r[run]
     name, _, drop = RUNS[run]
-    table = result.uns["samples"]["all"]
+    table = _samples(result, "all")
     sizes = pd.read_csv(REF / "size_factors.tsv", sep="\t")
     sizes = sizes[sizes["run"] == run].set_index("sample")["size_factor"]
     assert set(table.index) == set(sizes.index)
@@ -173,7 +180,7 @@ def test_equals_pydeseq2_called_directly_on_the_sums(against_r):
     from pydeseq2.ds import DeseqStats
 
     result = against_r["plain7"][0]
-    order = result.uns["samples"]["all"].index
+    order = _samples(result, "all").index
     tab = pd.read_csv(REF / "counts_nb.tsv.gz", sep="\t", index_col=0)
     samples = pd.read_csv(REF / "samples_nb.tsv", sep="\t", index_col=0).loc[order]
     counts = tab[order].T
@@ -202,7 +209,7 @@ def test_equals_pydeseq2_called_directly_on_the_sums(against_r):
                       ("pvalue", "pvalue"), ("baseMean", "base_mean")]:
         np.testing.assert_allclose(ours[name], expected[col], rtol=1e-12, err_msg=name)
     np.testing.assert_allclose(
-        result.uns["samples"]["all"]["size_factor"], dds.obs["size_factors"], rtol=1e-12,
+        _samples(result, "all")["size_factor"], dds.obs["size_factors"], rtol=1e-12,
     )
 
 
@@ -349,7 +356,7 @@ def test_sums_are_each_samples_counts():
     result = _run(adata)
     X = adata.X.toarray()
     for group in result.obs_names:
-        table = result.uns["samples"][group]
+        table = _samples(result, group)
         for sample, row in table.iterrows():
             cells = (adata.obs["cell_type"] == group) & (adata.obs["specimen"] == sample)
             assert row["n_cells"] == cells.sum()
@@ -399,6 +406,78 @@ def test_a_dataset_of_one_anndata_per_sample_needs_no_sample_key(tmp_path):
     _assert_same(result, expected)
 
 
+@pytest.mark.parametrize("dense", [False, True])
+def test_anndata_backed_mode_gives_the_same_result(tmp_path, monkeypatch, dense):
+    """An AnnData opened in anndata's own backed mode, which the Rust reader
+    cannot open, is summed in blocks of rows; a small block makes several."""
+    adata = _two_types()
+    expected = _run(adata)
+    if dense:
+        adata.X = adata.X.toarray()
+    adata.write_h5ad(tmp_path / "x.h5ad")
+    backed = ad.read_h5ad(tmp_path / "x.h5ad", backed="r")
+    monkeypatch.setattr(dp, "_MAX_BLOCK", adata.n_vars * 50)
+    result = _run(backed)
+    backed.file.close()
+    _assert_same(result, expected)
+
+
+def test_cells_with_no_label_are_left_out():
+    """Nullable columns hold pandas' NA. Cells with no sample or no group are
+    left out. A sample whose cells have no condition is left out of the
+    contrast, and one whose cells disagree about it is refused."""
+    full = _two_types()
+    first = full.obs_names[:10]  # cells of s0, type A
+    expected = _run(full[10:].copy())
+    for key in ["specimen", "cell_type"]:
+        adata = _two_types()
+        column = adata.obs[key].astype("string")
+        column[first] = pd.NA
+        adata.obs[key] = column
+        _assert_same(_run(adata), expected)
+
+    adata = _two_types()
+    column = adata.obs["condition"].astype("string")
+    column[adata.obs["specimen"] == "s0"] = pd.NA
+    adata.obs["condition"] = column
+    _assert_same(_run(adata), _run(full[(full.obs["specimen"] != "s0").to_numpy()].copy()))
+    column[adata.obs["specimen"] == "s0"] = "ctrl"
+    column[first] = pd.NA
+    adata.obs["condition"] = column
+    with pytest.raises(ValueError, match="one value per sample.*'s0'"):
+        _run(adata)
+
+
+def test_a_covariate_may_take_any_name_but_a_column_of_the_sample_table():
+    """Covariates are fitted under internal names, so a covariate's name
+    cannot overwrite the sample or condition labels of the cells."""
+    adata = _two_types()
+    expected = _run(adata, covariates=["age"])
+    adata.obs["cov1"] = adata.obs["age"]
+    renamed = _run(adata, covariates=["cov1"])
+    for name in LAYERS:
+        np.testing.assert_array_equal(renamed.layers[name], expected.layers[name])
+    assert renamed.uns["params"]["design"] == "~ cov1 + condition"
+    assert "cov1" in renamed.uns["samples"].columns
+    adata.obs["sample"] = adata.obs["specimen"].map(lambda x: f"library_{x}")
+    for name in ["sample", "group", "n_cells"]:
+        with pytest.raises(ValueError, match="covariates must be distinct"):
+            _run(adata, covariates=[name])
+
+
+def test_a_group_name_with_a_slash_is_saved_and_read_back(tmp_path):
+    """Group names are values of `uns["samples"]`, never keys, so h5ad, which
+    refuses a key with a slash, stores them."""
+    adata = _two_types()
+    adata.obs["cell_type"] = adata.obs["cell_type"].map({"A": "NK/T", "B": "B"})
+    result = _run(adata)
+    assert list(result.obs_names) == ["B", "NK/T"]
+    result.write_h5ad(tmp_path / "slash.h5ad")
+    back = ad.read_h5ad(tmp_path / "slash.h5ad")
+    assert list(back.obs_names) == ["B", "NK/T"]
+    pd.testing.assert_frame_equal(back.uns["samples"], result.uns["samples"], check_dtype=False)
+
+
 def test_the_order_of_the_cells_does_not_change_the_result():
     """Samples are fitted in natural order, whatever order their cells come in,
     and PyDESeq2's fit depends on the order of its samples in the last digits."""
@@ -406,7 +485,7 @@ def test_the_order_of_the_cells_does_not_change_the_result():
     expected = _run(adata)
     shuffled = adata[np.random.default_rng(1).permutation(adata.n_obs)].copy()
     _assert_same(_run(shuffled), expected)
-    assert list(expected.uns["samples"]["A"].index) == [f"s{i}" for i in range(8)]
+    assert list(_samples(expected, "A").index) == [f"s{i}" for i in range(8)]
 
 
 def test_batches_of_groups_give_the_same_result(monkeypatch):
@@ -431,11 +510,11 @@ def test_each_group_is_tested_as_if_alone():
 def test_a_sample_with_too_few_cells_is_left_out_of_that_group():
     adata = _two_types()  # s1 has 8 cells of type B
     result = _run(adata)
-    table = result.uns["samples"]["B"]
+    table = _samples(result, "B")
     assert not table.loc["s1", "used"] and table.loc["s1", "n_cells"] == 8
     assert result.obs.loc["B", ["n_tested", "n_reference"]].tolist() == [3, 4]
     assert result.obs.loc["A", ["n_tested", "n_reference"]].tolist() == [4, 4]
-    assert result.uns["samples"]["A"]["used"].all()
+    assert _samples(result, "A")["used"].all()
     lowered = _run(adata, min_cells=8)
     assert lowered.obs.loc["B", ["n_tested", "n_reference"]].tolist() == [4, 4]
 
@@ -450,6 +529,24 @@ def test_a_group_with_too_few_samples_gets_a_row_of_nan(caplog):
         assert np.isnan(result.layers[name][row]).all()
         assert not np.isnan(result.layers[name][1 - row]).all()
     assert result.obs.loc["B", "n_features"] == 0
+
+
+def test_a_sample_with_no_counts_in_a_group_gets_its_group_a_row_of_nan(caplog):
+    """Its size factor cannot be estimated: R's DESeq2 stops, and PyDESeq2's
+    iterative fallback gives it a size factor of 0."""
+    adata = _two_types()
+    X = adata.X.toarray()
+    X[((adata.obs["specimen"] == "s2") & (adata.obs["cell_type"] == "B")).to_numpy()] = 0
+    adata.X = sp.csr_matrix(X)
+    with caplog.at_level(logging.WARNING):
+        result = _run(adata)
+    assert "Group B" in caplog.text and "s2" in caplog.text
+    row = list(result.obs_names).index("B")
+    for name in LAYERS:
+        assert np.isnan(result.layers[name][row]).all()
+    alone = _run(adata[(adata.obs["cell_type"] == "A").to_numpy()].copy())
+    for name in LAYERS:
+        np.testing.assert_array_equal(result.layers[name][1 - row], alone.layers[name][0])
 
 
 def test_a_group_whose_samples_confound_a_covariate_gets_a_row_of_nan(caplog):
@@ -476,7 +573,7 @@ def test_a_numeric_covariate_is_used_as_a_number_whatever_its_scale():
         np.testing.assert_allclose(months.layers[name], years.layers[name], rtol=1e-8, atol=1e-12)
     assert years.uns["params"]["design"] == "~ age + condition"
     assert years.uns["params"]["reduced"] == "~ age"
-    assert years.uns["samples"]["A"]["age"].dtype.kind == "f"
+    assert _samples(years, "A")["age"].dtype.kind == "f"
 
 
 def test_the_same_call_gives_the_same_result_twice_and_with_more_processes():
@@ -498,9 +595,12 @@ def test_output_layout(tmp_path):
     assert set(result.layers) == set(LAYERS) and result.X is None
     assert list(result.obs.columns) == ["n_tested", "n_reference", "n_cells", "n_features"]
     assert result.obs.loc["A", "n_cells"] == 8 * 30
-    table = result.uns["samples"]["A"]
-    assert list(table.columns) == ["condition", "age", "n_cells", "total_counts", "size_factor", "used"]
+    assert list(result.uns["samples"].columns) == [
+        "group", "sample", "condition", "age", "n_cells", "total_counts", "size_factor", "used",
+    ]
+    table = _samples(result, "A")
     assert table["size_factor"].notna().all()
+    assert len(result.uns["samples"]) == 16  # every sample has cells of both types
     params = result.uns["params"]
     assert params["tested"] == "case" and params["reference"] == "ctrl"
     assert params["test"] == "LRT" and params["alpha"] == 0.1
@@ -512,9 +612,7 @@ def test_output_layout(tmp_path):
     for name in LAYERS:
         np.testing.assert_array_equal(back.layers[name], result.layers[name])
     pd.testing.assert_frame_equal(back.obs, result.obs)
-    pd.testing.assert_frame_equal(
-        back.uns["samples"]["B"], result.uns["samples"]["B"], check_dtype=False,
-    )
+    pd.testing.assert_frame_equal(back.uns["samples"], result.uns["samples"], check_dtype=False)
     assert back.uns["params"]["design"] == params["design"]
 
 
