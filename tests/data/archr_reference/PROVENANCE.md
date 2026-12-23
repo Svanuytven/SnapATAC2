@@ -63,6 +63,19 @@ Two consequences:
   0.205378. Real sequence; a run on random sequence gives about 0.25 each, so
   this is a quick way to tell the two apart.
 
+## Co-accessibility files from `06_coaccessibility.R` (23 December 2026)
+
+`coaccessibility/lsi.tsv`, `groups.tsv` and `pairs.tsv` come from `06_coaccessibility.R`, run
+on the work directory of `02` with ArchR 1.0.3 and R 4.5.3. `addIterativeLSI` refuses PBSmall's
+1,744 peaks (it needs more than 1,000 variable features, and fewer than half of all features),
+so the embedding is ArchR's own `.computeLSI` on the Arrow file's peak matrix: LSI method 2,
+30 dimensions, seed 1. Its first dimension correlates 0.97 with log10(nFrags + 1), and
+`getReducedDims` drops it as it would for any LSI. `addCoAccessibility(k = 20, seed = 1)` kept
+122 of its 500 groups; with the default k = 100, the 127 cells leave one group and ArchR stops.
+The script's check passed: correlations recomputed in R from the exported groups equal ArchR's
+to 4.3e-15 for all 10,056 rows, which are 5,028 pairs that ArchR lists twice and `pairs.tsv`
+once.
+
 ## Motif files from `04_motif_matching.R` (23 December 2026)
 
 `motifs/peak_sequences.fa.gz`, `motifmatchr_fixed_counts.tsv` and
