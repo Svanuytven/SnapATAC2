@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gzip
 import logging
+import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal
@@ -81,9 +82,11 @@ def match_motifs(
         and `peak` (its row in the result). Rows follow the peaks sorted by chromosome
         name, start and end, and each peak's hits by start, so a hit inside two
         overlapping peaks is written once for each. Needed by the motif row of
-        :func:`~snapatac2.pl.browser_tracks`. Not written if None.
+        :func:`~snapatac2.pl.browser_tracks`, which finds it through the absolute
+        path recorded in the result. Not written if None.
     n_jobs : int, default: 8
-        Threads used for scanning.
+        Threads used for scanning. `n_jobs <= 0` uses every available thread, as
+        elsewhere in SnapATAC2.
 
     Returns
     -------
@@ -96,7 +99,8 @@ def match_motifs(
         the score `threshold`, the best score the motif can reach (`max_score`) and
         `n_peaks`, the number of peaks with a hit.
         `uns["motif_matching"]` records `pvalue`, the `background` used (A, C, G, T),
-        the `fasta`, the total `n_hits` and, if written, the `positions_file`.
+        the `fasta`, the total `n_hits` and, if written, the absolute path of the
+        `positions_file`.
 
     Raises
     ------
@@ -149,9 +153,11 @@ def match_motifs(
     if not fasta.exists():
         raise FileNotFoundError(f"FASTA file not found: {fasta}")
     if positions_file is not None:
-        positions_file = Path(positions_file)
+        # Recorded absolute, so the browser finds it from another working directory.
+        positions_file = Path(positions_file).resolve()
         if not positions_file.parent.exists():
             raise FileNotFoundError(f"folder not found: {positions_file.parent}")
+    n_jobs = int(n_jobs) if int(n_jobs) > 0 else _available_threads()
 
     out = internal.match_motifs(
         str(fasta),
@@ -161,7 +167,7 @@ def match_motifs(
         bg,
         None if positions_file is None else str(positions_file),
         _BATCH_SIZE,
-        int(n_jobs),
+        n_jobs,
     )
     x = _csr(out["indptr"], out["indices"], (len(regions), len(motifs)))
     var = pd.DataFrame(
@@ -267,6 +273,15 @@ def match_regions(
         index=pd.Index(names, dtype=str),
     )
     return AnnData(X=x, obs=pd.DataFrame(index=pd.Index(regions, dtype=str)), var=var)
+
+
+def _available_threads() -> int:
+    """The threads this process may run on: its CPU affinity where the system reports
+    one, as under a batch scheduler, otherwise every CPU."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 1
 
 
 def _csr(indptr, indices, shape) -> sp.csr_matrix:

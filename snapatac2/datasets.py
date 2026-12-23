@@ -305,8 +305,8 @@ def chromvar_motifs(species: Literal["human", "mouse"] = "human") -> list[PyDNAM
 
     See Also
     --------
-    :func:`~snapatac2.tl.match_motifs`: find motif matches in peaks.
-    :func:`cis_bp`: SnapATAC2's own CIS-BP collection, human only.
+    snapatac2.tl.match_motifs : Find motif matches in peaks.
+    cis_bp : SnapATAC2's own CIS-BP collection, human only.
 
     Examples
     --------
