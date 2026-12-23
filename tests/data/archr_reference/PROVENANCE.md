@@ -63,6 +63,52 @@ Two consequences:
   0.205378. Real sequence; a run on random sequence gives about 0.25 each, so
   this is a quick way to tell the two apart.
 
+## Co-accessibility files from `06_coaccessibility.R` (23 December 2026)
+
+`coaccessibility/lsi.tsv`, `groups.tsv` and `pairs.tsv` come from `06_coaccessibility.R`, run
+on the work directory of `02` with ArchR 1.0.3 and R 4.5.3. `addIterativeLSI` refuses PBSmall's
+1,744 peaks (it needs more than 1,000 variable features, and fewer than half of all features),
+so the embedding is ArchR's own `.computeLSI` on the Arrow file's peak matrix: LSI method 2,
+30 dimensions, seed 1. Its first dimension correlates 0.97 with log10(nFrags + 1), and
+`getReducedDims` drops it as it would for any LSI. `addCoAccessibility(k = 20, seed = 1)` kept
+122 of its 500 groups; with the default k = 100, the 127 cells leave one group and ArchR stops.
+The script's check passed: correlations recomputed in R from the exported groups equal ArchR's
+to 4.3e-15 for all 10,056 rows, which are 5,028 pairs that ArchR lists twice and `pairs.tsv`
+once.
+
+## Peak-to-gene files from `07_peak_to_gene.R` (23 December 2026)
+
+`peak_to_gene/` comes from `07_peak_to_gene.R`, run on the work directory of `02` with ArchR
+1.0.3 and R 4.5.3, on a copy of the Arrow file. PBSmall has no RNA, so the expression is
+synthetic: Poisson counts for the 2,454 genes of `hg19test2` with a unique symbol, whose mean
+depends on the cell type in the barcode and a size factor per cell (seed 1). Each gene's range
+is its strand-aware TSS, one base wide, so that ArchR, which anchors a gene at the start of its
+range (`R/IntegrativeAnalysis.R`, line 1158), pairs the same peaks and genes as a strand-aware
+port. `addPeak2GeneLinks(k = 20, seed = 1)` used the LSI and groups of `06` (`lsi.tsv` and
+`groups.tsv` are identical to `coaccessibility/`'s) and tested 17,940 pairs, 18 of them without
+a correlation (a constant peak or gene). The script's checks passed: correlations recomputed in R
+from the exported groups, with each cell's counts divided by its total and multiplied by 10^4
+first, equal ArchR's to 2.1e-15; the variance quantiles equal ArchR's exactly; and the pairs are
+exactly the peak and gene pairs whose peak centre lies within 250 kb of the TSS. All 691 pairs at
+r >= 0.45 pass ArchR's FDR of 1e-4.
+
+## TF regulator files from `08_tf_regulators.R` (23 December 2026)
+
+`tf_regulators/` comes from `08_tf_regulators.R`, run on the work directory of `02` with ArchR
+1.0.3 and R 4.5.3, on a copy of the Arrow file. It builds `07`'s project, LSI and synthetic
+expression with the same seeds and runs `correlateMatrices(useMatrix1 = "GeneExpressionMatrix",
+useMatrix2 = "MotifMatrix", k = 20, seed = 1)`, which kept the same 122 groups as `06` and `07`
+and tested 66 gene-motif pairs of 61 motifs: the MotifMatrix's z-scores, ArchR's
+`chromvar/z.tsv`. The book's maxDelta comes from `getGroupSE` over the cell types in the
+barcodes. The script's checks passed: correlations recomputed in R from the repeated groups,
+each group's mean NormCounts logged against its mean z, equal ArchR's to 5.6e-16, and maxDelta
+equals the range of the cell types' mean z exactly. ArchR's names, upper-cased and cut at "_"
+and "-", paired 5 motifs with an antisense gene as well as their factor's (PAX6-AS1, WT1-AS,
+PGR-AS1, NR2F1-AS1, SMAD5-AS1); the book's table, which keeps each motif's pair of highest |r|,
+kept WT1-AS and SMAD5-AS1. Its rule calls 2 regulators, MYOD1 and ALX4, with or without
+`padj < 0.01`. The expression is synthetic, so the correlations say nothing about these
+factors' biology.
+
 ## Motif files from `04_motif_matching.R` (23 December 2026)
 
 `motifs/peak_sequences.fa.gz`, `motifmatchr_fixed_counts.tsv` and
@@ -72,3 +118,14 @@ motifmatchr 1.32.0 from bioconda. Up to 1.36.0 motifmatchr adds the background t
 log-odds motif instead of subtracting it; the script stores each motif against the peaks'
 own base frequencies, which cancels that term, so the files hold motifmatchr 1.36.1's
 arithmetic. 1.36.1 itself was not run: bioconda has nothing newer than 1.32.0.
+
+## chromVAR files from `05_chromvar.R` (23 December 2026)
+
+`chromvar/bins.tsv`, `grid.tsv`, `sampler_draws.tsv`, `archr_method_neighbours.tsv` and
+`chromvar_package_variability.tsv` come from `05_chromvar.R`, run on this folder with chromVAR
+1.32.0 from bioconda, ArchR 1.0.3 and R 4.5.3. The script builds the input ArchR's
+`.computeBgdPeaks` gives chromVAR (each peak's insertions beside a column of ones, and its GC)
+and takes the bins from chromVAR's own code. Its check passed: with `set.seed(1)` that run
+draws ArchR's `background_peaks.tsv` exactly, all 87,200 entries, so the input is the one ArchR
+used. Its second check passed as well: `computeDeviations` on the exported inputs gives
+`chromvar_package_z.tsv`.

@@ -106,7 +106,14 @@ impl Annotation {
         let mut starts = Vec::with_capacity(self.genes.len());
         let mut ends = Vec::with_capacity(self.genes.len());
         let mut strands = Vec::with_capacity(self.genes.len());
-        for ((_, id), gene) in self.genes {
+        // A HashMap iterates in a different order on every run: sort, so the
+        // same file always gives the same table, and the first of two genes
+        // that share an id (the PAR genes on chrX and chrY) is always the same.
+        let mut genes: Vec<_> = self.genes.into_iter().collect();
+        genes.sort_unstable_by(|((_, a_id), a), ((_, b_id), b)| {
+            (&a.chrom, a.left, a.right, a_id).cmp(&(&b.chrom, b.left, b.right, b_id))
+        });
+        for ((_, id), gene) in genes {
             ids.push(id);
             names.push(gene.name);
             chroms.push(gene.chrom);
@@ -172,7 +179,8 @@ fn read_gff<R: BufRead>(input: R, name_key: &str, id_key: &str) -> Result<Annota
 /// per-transcript TSS for the distance to the nearest one.
 ///
 /// Returns three tables: genes as `chrom, start, end, strand, gene_name,
-/// gene_id`, one row per gene id pooled over its transcripts; exons as `chrom,
+/// gene_id`, one row per gene id and chromosome pooled over its transcripts,
+/// sorted by chromosome name, start, end and id; exons as `chrom,
 /// start, end, gene_name`, the name falling back to the gene id as it does for
 /// genes; and TSS as `chrom, position, name`, one row per transcript.
 /// Coordinates are 0-based and half-open, as everywhere else in this package.

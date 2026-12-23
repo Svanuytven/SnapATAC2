@@ -244,7 +244,7 @@ def test_motif_row_height_and_names(tmp_path):
     height = {h: _motif_axis(f).get_position().height * f.get_size_inches()[1] for h, f in figs.items()}
     assert height[(10, 3, 1)] == pytest.approx(height[(10, 3, 1, 1)])
     assert height[(10, 3, 1, 3)] > 2 * height[(10, 3, 1, 1)]
-    with pytest.raises(ValueError, match="3 or 4 values"):
+    with pytest.raises(ValueError, match="3 to 5 values"):
         snap.pl.browser_tracks(adata, REGION, groupby="grp", height_ratios=(10, 3))
 
 

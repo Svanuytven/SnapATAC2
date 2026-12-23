@@ -53,6 +53,16 @@ Differential analysis
    tl.marker_regions
    tl.diff_test
 
+Co-accessibility and gene links
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autosummary::
+   :toctree: _autosummary
+
+   tl.co_accessibility
+   tl.link_peaks_to_genes
+   tl.peak_to_gene_links
+
 Motif analysis
 ~~~~~~~~~~~~~~
 
@@ -63,6 +73,10 @@ Motif analysis
    tl.match_regions
    tl.region_enrichment
    tl.motif_enrichment
+   tl.background_peaks
+   tl.chromvar
+   tl.variable_motifs
+   tl.tf_regulators
 
 Network analysis (beta)
 ~~~~~~~~~~~~~~~~~~~~~~~

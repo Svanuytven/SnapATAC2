@@ -18,7 +18,11 @@ is involved. 127 cells pass QC (B 45, M 33, T 49).
 | `02_archr_reference.R` | The ArchR run on PBSmall and the export; about 3 min, 1 core, under 8 GB |
 | `03_check_reference.py` | Recomputes what it can from the fragment file and the export, without R |
 | `04_motif_matching.R` | After `02`: the peaks' sequences, and motifmatchr's matches with the background subtracted as in motifmatchr 1.36.1, for `tl.match_motifs`; about 3 min |
+| `05_chromvar.R` | After `02`: chromVAR's bins and sampler draws, ArchR's own background method and chromVAR's variability, for `tl.background_peaks`, `tl.chromvar` and `tl.variable_motifs`; seconds |
 | `run_archr_reference.sh` | Slurm job that runs 01, 02 and 03 |
+| `06_coaccessibility.R` | After `02`: an LSI of the peak matrix by ArchR's own `.computeLSI`, ArchR's seed cells, nearest cells and kept groups, and `addCoAccessibility`'s pairs, for `tl.co_accessibility`; seconds |
+| `07_peak_to_gene.R` | After `02`: a synthetic expression matrix for PBSmall's cells, added with `addGeneExpressionMatrix`, and `addPeak2GeneLinks`' pairs, correlations and variance quantiles from the same groups as `06`, for `tl.peak_to_gene_links`; under a minute |
+| `08_tf_regulators.R` | After `02`: `correlateMatrices` between `07`'s synthetic expression and the MotifMatrix z-scores of `02`, from the same groups as `06` and `07`, and the ArchR book's maxDelta and TF regulator rule, for `tl.tf_regulators`; under a minute |
 
 ## Requirements
 
@@ -107,7 +111,12 @@ Conventions:
 | `chromvar/` | `background_peaks`, `peak_bias` | 50 background peaks per peak; the insertions and GC they were matched on |
 | | `deviations`, `z`, `variability` | ArchR's chromVAR output |
 | | `chromvar_package_deviations`, `chromvar_package_z` | The chromVAR package on the same inputs |
+| | `bins`, `grid`, `sampler_draws` | From `05`: chromVAR's whitened coordinates and bin of each peak, its grid, and 20,000 draws of its sampler for five peaks, counted per drawn peak |
+| | `archr_method_neighbours`, `chromvar_package_variability` | From `05`: ArchR's `.ArchRBdgPeaks` on the same input, each row sorted; chromVAR's `computeVariability` without its bootstrap |
 | `tracks/` | `regions`, `bins`, `archr_plot_values` | Track regions; per group and 100 bp tile the counts behind ArchR's track; ArchR's plotted values |
+| `coaccessibility/` | `lsi`, `groups`, `pairs` | From `06`: the embedding with each cell's nFrags; ArchR's 500 seed cells with their 20 nearest cells and whether it kept the group; ArchR's pairs, once each, with its correlation, t statistic, p-value and FDR |
+| `peak_to_gene/` | `lsi`, `groups`, `genes`, `expression.mtx.gz`, `pairs.tsv.gz` | From `07`: `06`'s embedding and groups; the synthetic expression's genes with their TSS and its counts, cells x genes in `lsi`'s order; every pair `addPeak2GeneLinks` tests, with its correlation, FDR and variance quantiles |
+| `tf_regulators/` | `correlations`, `max_delta`, `regulators` | From `08`: every gene-motif pair `correlateMatrices` tests, with its correlation, Bonferroni-adjusted and raw p-value; each motif's maxDelta over the cell types; the book's table, one row per motif, with TFRegulator |
 
 `tile` in `tracks/bins.tsv` is ArchR's tile start, computed from 1-based positions: tile `t`
 holds 1-based positions `t` to `t + 99`, that is 0-based `[t - 1, t + 99)`.

@@ -17,6 +17,10 @@ References
     *A single-cell atlas of chromatin accessibility in the human genome*,
     `Cell <https://doi.org/10.1016/j.cell.2021.10.024>`__.
 
+.. [Pliner18] Pliner *et al.* (2018),
+    *Cicero predicts cis-regulatory DNA interactions from single-cell chromatin accessibility data*,
+    `Molecular Cell <https://doi.org/10.1016/j.molcel.2018.06.044>`__.
+
 .. [Weirauch14] Weirauch *et al.* (2014),
     *Determination and inference of eukaryotic transcription factor sequence specificity*,
     `Cell <https://doi.org/10.1016/j.cell.2014.08.009>`__.
@@ -28,3 +32,7 @@ References
 .. [Miao24] Miao *et al.* (2024),
     *Uniform quantification of single-nucleusATAC-seq data with Paired-InsertionCounting (PIC) and a model-based insertionrate estimator*,
     `Nature Methods <https://doi.org/10.1038/s41592-023-02103-7>`__.
+
+.. [Schep17] Schep *et al.* (2017),
+    *chromVAR: inferring transcription-factor-associated accessibility from single-cell epigenomic data*,
+    `Nature Methods <https://doi.org/10.1038/nmeth.4401>`__.
