@@ -1,10 +1,16 @@
-use anyhow::{Context, Result};
-use numpy::{PyArray2, PyArrayMethods, PyUntypedArrayMethods};
-use pyo3::{prelude::*, pybacked::PyBackedStr};
+use std::{path::PathBuf, str::FromStr};
+
+use anyhow::{anyhow, ensure, Context, Result};
+use bed_utils::bed::GenomicRange;
+use numpy::{
+    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArrayMethods,
+};
+use pyo3::{prelude::*, pybacked::PyBackedStr, types::PyDict};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use statrs::distribution::{Binomial, DiscreteCDF};
 
 use snapatac2_core::motif;
+use snapatac2_core::motif_match::{self, BackgroundInput, MotifInput, ScoreMatrix};
 
 /** Represent a DNA motif as a position weight matrix.
 
@@ -144,6 +150,20 @@ impl PyDNAMotif {
     /// values indicate a more informative PWM.
     fn info_content(&self) -> f64 {
         self.0.info_content()
+    }
+
+    /// The number of positions of the motif.
+    #[getter]
+    fn width(&self) -> usize {
+        self.0.size()
+    }
+
+    /// The motif's probabilities: one row per position, columns A/C/G/T, as a
+    /// new numpy array of shape `(width, 4)`.
+    #[getter]
+    fn probability<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        let rows: Vec<Vec<f64>> = self.0.probability.iter().map(|r| r.to_vec()).collect();
+        PyArray2::from_vec2(py, &rows).expect("every row holds four values")
     }
 
     /// Create a motif scanner with specified nucleotide background probabilities.
@@ -511,7 +531,7 @@ impl PyDNAMotifTest {
 /// Parameters
 /// ----------
 /// filename : str | Path
-///     Path to the MEME format file.
+///     Path to the MEME format file, plain, gzipped or zstd-compressed.
 ///
 /// Returns
 /// -------
@@ -526,11 +546,143 @@ impl PyDNAMotifTest {
 /// >>> scanner.exist("ACGTACGT", pvalue=1e-5)
 #[pyfunction]
 pub(crate) fn read_motifs(filename: &str) -> Result<Vec<PyDNAMotif>> {
-    let content = std::fs::read_to_string(filename)
-        .with_context(|| format!("could not read motif file: {}", filename))?;
+    ensure!(
+        std::path::Path::new(filename).is_file(),
+        "could not read motif file: {}: no such file",
+        filename
+    );
+    let mut content = String::new();
+    std::io::Read::read_to_string(
+        &mut snapatac2_core::utils::open_file_for_read(filename),
+        &mut content,
+    )
+    .with_context(|| format!("could not read motif file: {}", filename))?;
     Ok(motif::parse_meme(&content)
         .with_context(|| format!("could not parse motif file: {}", filename))?
         .into_iter()
         .map(PyDNAMotif)
         .collect())
+}
+
+fn parse_regions(regions: &[String]) -> Result<Vec<GenomicRange>> {
+    regions
+        .iter()
+        .map(|r| {
+            GenomicRange::from_str(r).map_err(|e| anyhow!("cannot read the region {:?}: {:?}", r, e))
+        })
+        .collect()
+}
+
+fn match_output<'py>(py: Python<'py>, out: motif_match::MatchOutput) -> Result<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("indptr", out.indptr.into_pyarray(py))?;
+    d.set_item("indices", out.indices.into_pyarray(py))?;
+    d.set_item("thresholds", out.thresholds.into_pyarray(py))?;
+    d.set_item("gc", out.gc.into_pyarray(py))?;
+    d.set_item("background", out.background.to_vec())?;
+    d.set_item("n_hits", out.n_hits)?;
+    Ok(d)
+}
+
+/// Scan regions of a genome for motifs on both strands: the engine of
+/// `snapatac2.tl.match_motifs`, which documents the method.
+///
+/// Returns a dict with the regions x motifs matrix as CSR arrays (`indptr`,
+/// `indices`), each motif's score cut-off (`thresholds`), each region's GC share
+/// (`gc`), the background used (`background`, A/C/G/T) and the number of hits
+/// (`n_hits`). With `background=None` the background is the base composition of
+/// the regions.
+#[pyfunction]
+#[pyo3(signature = (fasta, regions, motifs, pvalue, background=None, positions_file=None, batch_size=5000, n_jobs=8))]
+pub(crate) fn match_motifs<'py>(
+    py: Python<'py>,
+    fasta: PathBuf,
+    regions: Vec<String>,
+    motifs: Vec<PyDNAMotif>,
+    pvalue: f64,
+    background: Option<[f64; 4]>,
+    positions_file: Option<PathBuf>,
+    batch_size: usize,
+    n_jobs: usize,
+) -> Result<Bound<'py, PyDict>> {
+    let ranges = parse_regions(&regions)?;
+    let ids: Vec<String> = motifs.iter().map(|m| m.0.id.clone()).collect();
+    let probability: Vec<Vec<[f64; 4]>> = motifs.into_iter().map(|m| m.0.probability).collect();
+    let background = match background {
+        Some(bg) => BackgroundInput::Given(bg),
+        None => BackgroundInput::Regions,
+    };
+    let out = py.detach(|| -> Result<motif_match::MatchOutput> {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n_jobs.max(1))
+            .build()?
+            .install(|| {
+                motif_match::match_motifs(
+                    &fasta,
+                    &ranges,
+                    MotifInput::Probabilities(probability),
+                    &ids,
+                    background,
+                    pvalue,
+                    positions_file.as_deref(),
+                    batch_size,
+                )
+            })
+    })?;
+    match_output(py, out)
+}
+
+/// The scanner of `match_motifs` run on score matrices as given, with cut-offs set
+/// under `background`. For reproducing another tool's scores in tests, such as
+/// ArchR's, whose matrices carry motifmatchr's background error.
+#[pyfunction]
+#[pyo3(signature = (fasta, regions, matrices, ids, background, pvalue, positions_file=None, batch_size=5000))]
+pub(crate) fn _match_score_matrices<'py>(
+    py: Python<'py>,
+    fasta: PathBuf,
+    regions: Vec<String>,
+    matrices: Vec<PyReadonlyArray2<'py, f64>>,
+    ids: Vec<String>,
+    background: [f64; 4],
+    pvalue: f64,
+    positions_file: Option<PathBuf>,
+    batch_size: usize,
+) -> Result<Bound<'py, PyDict>> {
+    let ranges = parse_regions(&regions)?;
+    let scores = matrices
+        .iter()
+        .map(|m| {
+            let a = m.as_array();
+            ensure!(a.ncols() == 4, "a score matrix needs 4 columns, A/C/G/T");
+            Ok(ScoreMatrix(a.rows().into_iter().map(|r| [r[0], r[1], r[2], r[3]]).collect()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let out = py.detach(|| {
+        motif_match::match_motifs(
+            &fasta,
+            &ranges,
+            MotifInput::Scores(scores),
+            &ids,
+            BackgroundInput::Given(background),
+            pvalue,
+            positions_file.as_deref(),
+            batch_size,
+        )
+    })?;
+    match_output(py, out)
+}
+
+/// Which `peaks` overlap each set of regions by at least one base, strand ignored:
+/// the CSR arrays (`indptr`, `indices`) of a peaks x sets boolean matrix. The engine
+/// of `snapatac2.tl.match_regions`.
+#[pyfunction]
+pub(crate) fn overlap_regions<'py>(
+    py: Python<'py>,
+    peaks: Vec<String>,
+    sets: Vec<Vec<String>>,
+) -> Result<(Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<u32>>)> {
+    let peaks = parse_regions(&peaks)?;
+    let sets = sets.iter().map(|s| parse_regions(s)).collect::<Result<Vec<_>>>()?;
+    let (indptr, indices) = py.detach(|| motif_match::overlap_regions(&peaks, &sets));
+    Ok((indptr.into_pyarray(py), indices.into_pyarray(py)))
 }

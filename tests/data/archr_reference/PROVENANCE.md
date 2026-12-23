@@ -62,3 +62,13 @@ Two consequences:
 - Scan background base frequencies A/C/G/T = 0.206874, 0.292904, 0.294844,
   0.205378. Real sequence; a run on random sequence gives about 0.25 each, so
   this is a quick way to tell the two apart.
+
+## Motif files from `04_motif_matching.R` (23 December 2026)
+
+`motifs/peak_sequences.fa.gz`, `motifmatchr_fixed_counts.tsv` and
+`motifmatchr_fixed_positions.tsv` come from `04_motif_matching.R --fasta`, run on a FASTA
+of the same NCBI GRCh37 chr5 and chr11 that went into the local BSgenome above, with
+motifmatchr 1.32.0 from bioconda. Up to 1.36.0 motifmatchr adds the background to a
+log-odds motif instead of subtracting it; the script stores each motif against the peaks'
+own base frequencies, which cancels that term, so the files hold motifmatchr 1.36.1's
+arithmetic. 1.36.1 itself was not run: bioconda has nothing newer than 1.32.0.

@@ -59,6 +59,9 @@ Motif analysis
 .. autosummary::
    :toctree: _autosummary
 
+   tl.match_motifs
+   tl.match_regions
+   tl.region_enrichment
    tl.motif_enrichment
 
 Network analysis (beta)

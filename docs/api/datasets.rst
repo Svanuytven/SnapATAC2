@@ -33,6 +33,7 @@ Motifs
 .. autosummary::
     :toctree: _autosummary
 
+    datasets.chromvar_motifs
     datasets.cis_bp
     datasets.Meuleman_2020
 

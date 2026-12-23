@@ -4,6 +4,7 @@ pub mod feature_count;
 pub mod genome;
 pub mod marker;
 pub mod motif;
+pub mod motif_match;
 pub mod network;
 pub mod preprocessing;
 pub mod utils;

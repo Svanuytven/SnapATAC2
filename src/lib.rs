@@ -40,6 +40,9 @@ fn _snapatac2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<motif::PyDNAMotifScanner>().unwrap();
     m.add_class::<motif::PyDNAMotifTest>().unwrap();
     m.add_function(wrap_pyfunction!(motif::read_motifs, m)?)?;
+    m.add_function(wrap_pyfunction!(motif::match_motifs, m)?)?;
+    m.add_function(wrap_pyfunction!(motif::_match_score_matrices, m)?)?;
+    m.add_function(wrap_pyfunction!(motif::overlap_regions, m)?)?;
 
     // Preprocessing related functions
     m.add_function(wrap_pyfunction!(preprocessing::make_fragment_file, m)?)?;

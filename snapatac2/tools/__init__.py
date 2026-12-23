@@ -11,5 +11,7 @@ from ._markers import marker_features, get_markers
 from ._diff_pseudobulk import diff_pseudobulk
 from ._network import *
 from ._motif import motif_enrichment
+from ._motif_match import match_motifs, match_regions
+from ._region_enrichment import region_enrichment
 from ._integration import transfer_labels
 from ._misc import *

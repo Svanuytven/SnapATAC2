@@ -28,9 +28,9 @@ lexical = "7"
 log = "0.4"
 ndarray = { version = "0.17", features = ["rayon"] }
 num = "0.4"
-noodles = { version = "0.104", features = ["core", "fastq", "bam", "sam", "gff", "gtf"] }
+noodles = { version = "0.104", features = ["core", "fasta", "fastq", "bam", "sam", "gff", "gtf"] }
 sprs = "0.11"
-polars = { version = "0.55", features = ["ndarray", "dtype-categorical"] }
+polars = { version = "0.55", features = ["ndarray", "dtype-categorical", "parquet"] }
 rayon = "1.11"
 regex = "1.11"
 statrs = "0.18"
