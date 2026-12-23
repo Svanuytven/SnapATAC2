@@ -10,6 +10,7 @@ import logging
 from fractions import Fraction
 from pathlib import Path
 
+import anndata
 import numpy as np
 import pandas as pd
 import pytest
@@ -314,6 +315,17 @@ def _with_bias(adata):
     return adata
 
 
+def _pairs(result, group, key="cell"):
+    """The barcodes of `group`'s pairs, its own cells or their background."""
+    pairs = result.uns["matching"]["pairs"]
+    return list(pairs.loc[pairs["group"] == group, key])
+
+
+def _proportions(result, group):
+    table = result.uns["matching"]["proportions"]
+    return table[table["group"] == group].set_index("background_group")
+
+
 def test_marker_features_output(reference):
     adata = _with_bias(reference[0].copy())
     result = snap.tl.marker_features(adata, "cell_type", seed=3)
@@ -323,20 +335,25 @@ def test_marker_features_output(reference):
     assert result.obs["n_matched"].tolist() == [35, 25, 38]
     assert result.obs["n_cells"].tolist() == [45, 33, 49]
     assert result.obs["background"].tolist() == ["M, T", "B, T", "B, M"]
+    assert list(result.uns["matching"]["pairs"].columns) == ["group", "cell", "background"]
+    assert list(result.uns["matching"]["proportions"].columns) == [
+        "group", "background_group", "target", "drawn",
+    ]
     for group, n in zip(GROUPS, [35, 25, 38]):
-        m = result.uns["matching"][group]
-        assert len(m["cells"]) == len(m["background"]) == n
-        assert set(adata.obs.loc[m["cells"], "cell_type"]) == {group}
-        assert group not in set(adata.obs.loc[m["background"], "cell_type"])
-        assert m["proportions"]["drawn"].sum() == n
+        cells, background = _pairs(result, group), _pairs(result, group, "background")
+        assert len(cells) == len(background) == n
+        assert set(adata.obs.loc[cells, "cell_type"]) == {group}
+        assert group not in set(adata.obs.loc[background, "cell_type"])
+        assert _proportions(result, group)["drawn"].sum() == n
+        assert list(_proportions(result, group).index) == [g for g in GROUPS if g != group]
     # The same seed pairs the same cells, and so gives the same statistics;
     # testing fewer groups changes nothing for the others.
     again = snap.tl.marker_features(adata, "cell_type", groups=["M"], seed=3)
-    np.testing.assert_array_equal(again.uns["matching"]["M"]["cells"], result.uns["matching"]["M"]["cells"])
+    assert _pairs(again, "M") == _pairs(result, "M")
     for name in result.layers:
         np.testing.assert_array_equal(again.layers[name][0], result.layers[name][1])
     other = snap.tl.marker_features(adata, "cell_type", groups=["M"], seed=4)
-    assert list(other.uns["matching"]["M"]["cells"]) != list(again.uns["matching"]["M"]["cells"])
+    assert _pairs(other, "M") != _pairs(again, "M")
     assert result.uns["params"]["test"] == "wilcoxon"
 
     ttest = snap.tl.marker_features(adata, "cell_type", test="ttest")
@@ -352,7 +369,7 @@ def test_marker_features_result_is_written_and_read(reference, tmp_path):
     result.write_h5ad(tmp_path / "markers.h5ad")
     back = snap.read(tmp_path / "markers.h5ad", backed=None)
     np.testing.assert_array_equal(back.layers["fdr"], result.layers["fdr"])
-    assert list(back.uns["matching"]["B"]["background"]) == list(result.uns["matching"]["B"]["background"])
+    assert _pairs(back, "B", "background") == _pairs(result, "B", "background")
     assert back.obs["background"].tolist() == ["T"]
 
 
@@ -361,7 +378,7 @@ def test_marker_features_normalizations(reference):
     tss = snap.tl.marker_features(adata, "cell_type", groups=["B"], test="ttest")
     total = snap.tl.marker_features(adata, "cell_type", groups=["B"], test="ttest", normalize="total")
     raw = snap.tl.marker_features(adata, "cell_type", groups=["B"], test="ttest", normalize=None)
-    fg = [adata.obs_names.get_loc(c) for c in raw.uns["matching"]["B"]["cells"]]
+    fg = [adata.obs_names.get_loc(c) for c in _pairs(raw, "B")]
     np.testing.assert_allclose(raw.layers["mean"][0], adata.X[fg].toarray().mean(axis=0))
     totals = np.asarray(adata.X.sum(axis=1)).ravel()[fg]
     np.testing.assert_allclose(
@@ -461,8 +478,8 @@ def test_shuffled_labels_give_no_more_markers_than_the_fdr_allows(reference):
                 continue
             for group in result.obs_names:
                 n_runs += 1
-                fg = [rows[c] for c in result.uns["matching"][group]["cells"]]
-                bg = [rows[c] for c in result.uns["matching"][group]["background"]]
+                fg = [rows[c] for c in _pairs(result, group)]
+                bg = [rows[c] for c in _pairs(result, group, "background")]
                 s1 = np.asarray((counts[fg] > 0).sum(axis=0)).ravel()
                 s2 = np.asarray((counts[bg] > 0).sum(axis=0)).ravel()
                 p = _archr_binomial(s1, s2, len(fg), len(bg))
@@ -519,6 +536,44 @@ def test_backed_anndata_and_dataset_give_the_same_result(reference, tmp_path, te
     _assert_same(result, expected)
 
 
+def test_anndata_backed_mode_gives_the_same_result(reference, tmp_path):
+    """An AnnData opened in anndata's own backed mode. h5py reads the rows of a
+    dense X only in increasing order, and pairs come in random order."""
+    adata = _with_bias(reference[0].copy())
+    expected = snap.tl.marker_features(adata, "cell_type", seed=5)
+    for name, X in [("csr", sp.csr_matrix(adata.X)), ("dense", sp.csr_matrix(adata.X).toarray())]:
+        stored = adata.copy()
+        stored.X = X
+        stored.write_h5ad(tmp_path / f"{name}.h5ad")
+        backed = anndata.read_h5ad(tmp_path / f"{name}.h5ad", backed="r")
+        result = snap.tl.marker_features(backed, "cell_type", seed=5)
+        backed.file.close()
+        _assert_same(result, expected)
+
+
+def test_group_names_with_a_slash_and_cells_with_no_label(reference, tmp_path):
+    """A group named "NK/T" is saved to h5ad and read back whole: it is a
+    value in the matching tables, never a key. Cells whose label is pandas'
+    NA are neither a group nor background."""
+    adata = _with_bias(reference[0].copy())
+    labels = adata.obs["cell_type"].astype(str).replace({"T": "NK/T"}).astype("string")
+    labels.iloc[:10] = pd.NA
+    adata.obs["label"] = labels
+    result = snap.tl.marker_features(adata, "label", seed=2)
+    assert list(result.obs_names) == ["B", "M", "NK/T"]
+    pairs = result.uns["matching"]["pairs"]
+    assert not set(adata.obs_names[:10]) & (set(pairs["cell"]) | set(pairs["background"]))
+    assert set(pairs["group"]) == {"B", "M", "NK/T"}
+
+    result.write_h5ad(tmp_path / "slash.h5ad")
+    back = anndata.read_h5ad(tmp_path / "slash.h5ad")
+    assert list(back.obs_names) == ["B", "M", "NK/T"]
+    for key in ["pairs", "proportions"]:
+        pd.testing.assert_frame_equal(
+            back.uns["matching"][key], result.uns["matching"][key], check_dtype=False,
+        )
+
+
 @pytest.mark.parametrize("test", ["wilcoxon", "ttest", "fisher"])
 def test_blocks_of_features_and_chunks_of_cells_give_the_same_result(reference, monkeypatch, test):
     """Features are tested a block at a time and cell totals summed a chunk
@@ -535,9 +590,8 @@ def _assert_same(result, expected):
     assert list(result.var_names) == list(expected.var_names)
     for name in expected.layers:
         np.testing.assert_allclose(result.layers[name], expected.layers[name], rtol=1e-14, err_msg=name)
-    for group in expected.obs_names:
-        for key in ["cells", "background"]:
-            assert list(result.uns["matching"][group][key]) == list(expected.uns["matching"][group][key])
+    for key in ["pairs", "proportions"]:
+        pd.testing.assert_frame_equal(result.uns["matching"][key], expected.uns["matching"][key])
 
 
 # ---------------------------------------------------------------------------

@@ -138,9 +138,11 @@ def marker_features(
 
         `obs` holds `n_cells`, the group's size, `n_matched`, the number of
         cells tested on each side, and `background`, the groups its background
-        could come from. `uns["matching"][group]` holds `cells` and
-        `background`, the paired barcodes in pair order, and `proportions`,
-        each background group's target and drawn number of cells.
+        could come from. `uns["matching"]` holds two tables: `pairs`, a row
+        per pair with its `group`, the group's `cell` and the `background`
+        cell paired with it, in pair order; and `proportions`, for each
+        `group` and `background_group`, the `target` and `drawn` numbers of
+        cells.
         `uns["params"]` records the arguments.
 
     Raises
@@ -226,7 +228,7 @@ def marker_features(
     barcodes = np.asarray(adata.obs_names, dtype=object)
 
     layers = {name: np.full((len(groups), adata.n_vars), np.nan) for name in _LAYERS[test]}
-    n_matched, drawn_from, matching = [], [], {}
+    n_matched, drawn_from, pairs, proportions = [], [], [], []
     for i, group in enumerate(groups):
         rng = np.random.default_rng([seed, zlib.crc32(group.encode())])
         fg, bg, table = _match(
@@ -244,11 +246,21 @@ def marker_features(
                 layers[name][i] = stats[name]
         n_matched.append(fg.size)
         drawn_from.append(", ".join(table.index))
-        matching[group] = {
-            "cells": barcodes[fg].astype(str),
-            "background": barcodes[bg].astype(str),
-            "proportions": table,
-        }
+        pairs.append(
+            pd.DataFrame(
+                {"group": group, "cell": barcodes[fg].astype(str), "background": barcodes[bg].astype(str)}
+            )
+        )
+        proportions.append(
+            pd.DataFrame(
+                {
+                    "group": group,
+                    "background_group": table.index.to_numpy(dtype=str),
+                    "target": table["target"].to_numpy(),
+                    "drawn": table["drawn"].to_numpy(),
+                }
+            )
+        )
 
     obs = pd.DataFrame(
         {
@@ -260,7 +272,9 @@ def marker_features(
     )
     var = pd.DataFrame(index=pd.Index(np.asarray(adata.var_names, dtype=str)))
     result = AnnData(obs=obs, var=var, layers=layers)
-    result.uns["matching"] = matching
+    # Long tables rather than one entry per group: a group name such as
+    # "NK/T" cannot be a key of `uns` in an h5ad file.
+    result.uns["matching"] = {"pairs": _stack(pairs), "proportions": _stack(proportions)}
     result.uns["params"] = {
         "test": test,
         "bias": np.array(bias, dtype=str),
@@ -525,6 +539,13 @@ def _match(
     return np.asarray(pairs_fg, dtype=np.int64), bg_cells[pairs_bg], table
 
 
+def _stack(tables: list) -> pd.DataFrame:
+    """Tables one under the other, indexed "0", "1", ... as h5ad stores them."""
+    out = pd.concat(tables, ignore_index=True)
+    out.index = out.index.astype(str)
+    return out
+
+
 def _test_group(adata, fg: np.ndarray, bg: np.ndarray, factors, test: str) -> dict:
     """Test every feature between the cells `fg` and `bg`, rows of `adata.X`.
 
@@ -532,7 +553,10 @@ def _test_group(adata, fg: np.ndarray, bg: np.ndarray, factors, test: str) -> di
     `_FEATURE_BLOCK` features at a time are scaled to float64 and tested.
     """
     rows = np.concatenate([fg, bg])
-    features = sp.csr_matrix(adata.X[rows.tolist(), :]).T.tocsr()
+    # Read the rows in increasing order, which h5py requires of an X in
+    # anndata's backed mode, then put them back in pair order.
+    unique, order = np.unique(rows, return_inverse=True)
+    features = sp.csr_matrix(adata.X[unique.tolist(), :])[order].T.tocsr()
     scale = None if factors is None else factors[rows]
     parts = []
     for start in range(0, features.shape[0], _FEATURE_BLOCK):
