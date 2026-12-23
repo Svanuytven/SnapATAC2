@@ -72,3 +72,14 @@ motifmatchr 1.32.0 from bioconda. Up to 1.36.0 motifmatchr adds the background t
 log-odds motif instead of subtracting it; the script stores each motif against the peaks'
 own base frequencies, which cancels that term, so the files hold motifmatchr 1.36.1's
 arithmetic. 1.36.1 itself was not run: bioconda has nothing newer than 1.32.0.
+
+## chromVAR files from `05_chromvar.R` (23 December 2026)
+
+`chromvar/bins.tsv`, `grid.tsv`, `sampler_draws.tsv`, `archr_method_neighbours.tsv` and
+`chromvar_package_variability.tsv` come from `05_chromvar.R`, run on this folder with chromVAR
+1.32.0 from bioconda, ArchR 1.0.3 and R 4.5.3. The script builds the input ArchR's
+`.computeBgdPeaks` gives chromVAR (each peak's insertions beside a column of ones, and its GC)
+and takes the bins from chromVAR's own code. Its check passed: with `set.seed(1)` that run
+draws ArchR's `background_peaks.tsv` exactly, all 87,200 entries, so the input is the one ArchR
+used. Its second check passed as well: `computeDeviations` on the exported inputs gives
+`chromvar_package_z.tsv`.

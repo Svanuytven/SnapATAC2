@@ -13,5 +13,6 @@ from ._network import *
 from ._motif import motif_enrichment
 from ._motif_match import match_motifs, match_regions
 from ._region_enrichment import region_enrichment
+from ._chromvar import background_peaks, chromvar, variable_motifs
 from ._integration import transfer_labels
 from ._misc import *
