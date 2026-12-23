@@ -279,21 +279,25 @@ def get_markers(
     max_fdr: float = 0.1,
     min_log2fc: float = 0.5,
     n: int | None = None,
+    direction: Literal["up", "down", "both"] = "up",
 ) -> dict[str, list[str]]:
     """
-    List the marker features of each group in a :func:`marker_features` result.
+    List the marker features of each group in a :func:`marker_features` or
+    :func:`diff_pseudobulk` result.
 
     To turn the tests of :func:`marker_features` into marker lists, call this
     with the cut-offs to apply. It is ArchR's `getMarkers` with its default
     `cutOff = "FDR <= 0.1 & Log2FC >= 0.5"` (`R/MarkerFeatures.R`, line 1303).
     The output is the mapping that :func:`marker_regions` returns and
-    :func:`motif_enrichment` takes.
+    :func:`motif_enrichment` takes. On a :func:`diff_pseudobulk` result it
+    lists the features that differ between the conditions in each group.
 
     Anti-Patterns
     -------------
-    - Do NOT expect features that are depleted in a group. The fold change
-      cut-off keeps features higher in the group than in its background; read
-      `result.layers` directly for the others.
+    - Do NOT expect features that are depleted in a group with the default
+      `direction="up"`. The fold change cut-off then keeps features higher in
+      the group than in its background, or higher in the tested condition than
+      in the reference; pass `direction="down"` or `"both"` for the others.
 
     Parameters
     ----------
@@ -306,6 +310,9 @@ def get_markers(
     n
         Most markers to return per group, those with the lowest FDR. None
         returns them all.
+    direction
+        `"up"` keeps features with a log2 fold change of `min_log2fc` or more,
+        `"down"` those with `-min_log2fc` or less, and `"both"` either.
 
     Returns
     -------
@@ -317,10 +324,13 @@ def get_markers(
     ------
     KeyError
         If `result` lacks the `fdr` or `log2fc` layer.
+    ValueError
+        If `direction` is not `"up"`, `"down"` or `"both"`.
 
     See Also
     --------
     marker_features : The tests this reads.
+    diff_pseudobulk : Tests between conditions this reads too.
     motif_enrichment : Motifs enriched in each group's markers.
 
     Examples
@@ -336,8 +346,14 @@ def get_markers(
     >>> all(len(v) <= 100 for v in markers.values())
     True
     """
+    if direction not in ("up", "down", "both"):
+        raise ValueError(f"direction must be 'up', 'down' or 'both', not {direction!r}.")
     fdr = np.asarray(result.layers["fdr"], dtype=float)
     log2fc = np.asarray(result.layers["log2fc"], dtype=float)
+    if direction == "down":
+        log2fc = -log2fc
+    elif direction == "both":
+        log2fc = np.abs(log2fc)
     names = np.asarray(result.var_names, dtype=object)
     out = {}
     for i, group in enumerate(result.obs_names):

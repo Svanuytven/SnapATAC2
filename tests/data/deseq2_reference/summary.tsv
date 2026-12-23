@@ -1,0 +1,13 @@
+run	n_features	fit_type	filter_theta	filter_threshold	n_na_pvalue	n_replaced	n_padj_01
+plain7	2201	parametric	0	7.38036925906816	0	5	117
+paired	2201	parametric	0.0193877551020408	10.9899574057956	0	0	126
+plain6	2192	parametric	0	6.93715653926526	5	0	115
+poisson	520	local	0	8.19151534451215	0	0	58
+split1	551	parametric	0	8.6724144318625	0	0	1
+split2	551	parametric	0	8.6724144318625	0	0	1
+split3	551	parametric	0	8.6724144318625	0	0	0
+split4	551	parametric	0	8.6724144318625	1	0	2
+split5	551	parametric	0	8.6724144318625	0	0	0
+split6	551	parametric	0	8.6724144318625	0	0	1
+split7	551	parametric	0	8.6724144318625	0	0	1
+split8	551	parametric	0	8.6724144318625	0	0	1
