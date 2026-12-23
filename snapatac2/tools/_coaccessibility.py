@@ -600,25 +600,23 @@ def _co_accessibility_table(source, key: str) -> tuple["polars.DataFrame", list[
     return table, peaks
 
 
-def _positions(peaks: list[str]) -> "polars.DataFrame":
-    """Each peak's chromosome and centre, as `_peak_positions` defines it."""
+def _positions(peaks) -> "polars.DataFrame":
+    """Each peak's chromosome, start, end and centre, as `_peak_positions`
+    places the centre. `pl.browser_tracks` draws links from the same centres."""
     import polars as pl
 
-    chrom = np.empty(len(peaks), dtype=object)
-    centre = np.empty(len(peaks), dtype=np.int64)
-    for i, name in enumerate(peaks):
-        found = _REGION.match(name)
-        if found is None:
-            raise ValueError(f"peak names must be 'chrom:start-end', not {name!r}")
-        start, end = int(found.group(2)), int(found.group(3))
-        chrom[i] = found.group(1)
-        centre[i] = start + (end - start - 1) // 2
-    return pl.DataFrame(
-        {
-            "peak": pl.Series(peaks, dtype=pl.String),
-            "chrom": pl.Series(chrom.tolist(), dtype=pl.String),
-            "centre": pl.Series(centre, dtype=pl.Int64),
-        }
+    names = pl.Series("peak", peaks, dtype=pl.String)
+    parts = names.str.extract_groups(_REGION.pattern)
+    frame = pl.DataFrame({"peak": names}).with_columns(
+        parts.struct.field("1").alias("chrom"),
+        parts.struct.field("2").cast(pl.Int64, strict=False).alias("start"),
+        parts.struct.field("3").cast(pl.Int64, strict=False).alias("end"),
+    )
+    bad = frame.filter(pl.col("start").is_null() | pl.col("end").is_null())
+    if bad.height:
+        raise ValueError(f"peak names must be 'chrom:start-end', not {bad['peak'][0]!r}")
+    return frame.with_columns(
+        (pl.col("start") + (pl.col("end") - pl.col("start") - 1) // 2).alias("centre")
     )
 
 
