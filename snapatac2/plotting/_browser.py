@@ -34,7 +34,7 @@ _HEIGHTS = (10, 3, 1, 1)
 _MOTIF_LIGHT = 0.3
 
 # With enrichment results, each shown group brings at most this many motifs at an
-# adjusted p-value at most `_MOTIF_FDR`.
+# adjusted p-value at most `_MOTIF_FDR`, among those with a hit in the region.
 _MOTIFS_PER_GROUP = 3
 _MOTIF_FDR = 0.05
 
@@ -536,9 +536,10 @@ def _short_float(value: float) -> str:
     return f"{mantissa}e{int(exponent)}"
 
 
-def _enriched_motifs(enrichment, show) -> list[str]:
-    """For each shown group with results, its motifs at adjusted p <= 0.05, smallest p
-    first, at most three; repeats merged, in order of first appearance."""
+def _enriched_motifs(enrichment, show, matched) -> list[str]:
+    """For each shown group with results, its motifs at adjusted p <= 0.05 among those
+    in `matched`, the motifs with a hit in the region, smallest p first, at most three;
+    repeats merged, in order of first appearance."""
     import polars as pl
 
     present = [g for g in show if g in enrichment]
@@ -546,19 +547,28 @@ def _enriched_motifs(enrichment, show) -> list[str]:
         logging.warning(
             "The enrichment results hold none of the groups shown, so no motif row is drawn."
         )
+        return []
     chosen = []
     for g in present:
         table = enrichment[g]
         if not isinstance(table, pl.DataFrame):
             table = pl.from_pandas(table)
         top = (
-            table.filter(pl.col("adjusted p-value") <= _MOTIF_FDR)
+            table.filter(
+                (pl.col("adjusted p-value") <= _MOTIF_FDR)
+                & pl.col("id").cast(pl.String).is_in(sorted(matched))
+            )
             .sort(["p-value", "id"])
             .get_column("id")
             .head(_MOTIFS_PER_GROUP)
             .to_list()
         )
         chosen += [str(m) for m in top]
+    if not chosen:
+        logging.warning(
+            "No motif at an adjusted p-value of at most %s in the groups shown has a hit "
+            "in the region, so no motif row is drawn.", _MOTIF_FDR,
+        )
     return list(dict.fromkeys(chosen))
 
 
@@ -606,10 +616,10 @@ def _motif_rows(motif_hits, motifs, chrom: str, start: int, end: int, show):
         )
     source, var, pvalue = _motif_table(motif_hits)
     frame = pl.scan_parquet(source) if isinstance(source, Path) else source.lazy()
+    in_view = (pl.col("chrom") == chrom) & (pl.col("start") < end) & (pl.col("end") > start)
 
-    if isinstance(motifs, dict) or hasattr(motifs, "keys"):
-        chosen = _enriched_motifs(motifs, show)
-    else:
+    enriched = isinstance(motifs, dict) or hasattr(motifs, "keys")
+    if not enriched:
         wanted = [motifs] if isinstance(motifs, str) else [str(m) for m in motifs]
         if var is not None:
             ids = [str(i) for i in var.index]
@@ -629,15 +639,10 @@ def _motif_rows(motif_hits, motifs, chrom: str, start: int, end: int, show):
         if unknown:
             raise ValueError(f"motif_hits has no motif {', '.join(unknown)}.")
         chosen = list(dict.fromkeys(chosen))
-    if not chosen:
-        return [], None
+        if not chosen:
+            return [], None
+        in_view = in_view & pl.col("motif").is_in(chosen)
 
-    in_view = (
-        (pl.col("chrom") == chrom)
-        & (pl.col("start") < end)
-        & (pl.col("end") > start)
-        & pl.col("motif").is_in(chosen)
-    )
     hits = (
         frame.filter(in_view)
         .select("motif", "start", "end", "strand", "score")
@@ -645,6 +650,13 @@ def _motif_rows(motif_hits, motifs, chrom: str, start: int, end: int, show):
         .unique(subset=["motif", "start", "strand"], keep="first", maintain_order=True)
         .collect()
     )
+    # A hit is drawn, and counts as in the region, where its centre is.
+    centre = (pl.col("start") + pl.col("end")) / 2
+    hits = hits.filter((centre >= start) & (centre <= end))
+    if enriched:
+        chosen = _enriched_motifs(motifs, show, set(hits.get_column("motif").to_list()))
+        if not chosen:
+            return [], None
     labels = {m: m for m in chosen}
     if var is not None and "name" in var:
         named = {m: str(var.loc[m, "name"]) for m in chosen}
@@ -657,9 +669,8 @@ def _motif_rows(motif_hits, motifs, chrom: str, start: int, end: int, show):
     for m in chosen:
         mine = hits.filter(pl.col("motif") == m)
         centres = (mine.get_column("start").to_numpy() + mine.get_column("end").to_numpy()) / 2
-        keep = (centres >= start) & (centres <= end)
-        score = mine.get_column("score").to_numpy()[keep]
-        forward = (mine.get_column("strand").to_numpy() == "+")[keep]
+        score = mine.get_column("score").to_numpy()
+        forward = mine.get_column("strand").to_numpy() == "+"
         if var is not None and "max_score" in var:
             lo, hi = float(var.loc[m, "threshold"]), float(var.loc[m, "max_score"])
         elif score.size:
@@ -667,7 +678,7 @@ def _motif_rows(motif_hits, motifs, chrom: str, start: int, end: int, show):
         else:
             lo = hi = 0.0
         shade = np.clip((score - lo) / (hi - lo), 0.0, 1.0) if hi > lo else np.ones(score.size)
-        rows.append((labels[m], centres[keep], forward, shade))
+        rows.append((labels[m], centres, forward, shade))
     note = "Sequence matches" + (f", p < {_short_float(pvalue)}" if pvalue is not None else "")
     return rows, note
 
@@ -832,8 +843,10 @@ def browser_tracks(
         Which motifs to draw, one row each, with `motif_hits`: motif ids or factor
         names (a name draws every motif of that factor), or the result of
         :func:`~snapatac2.tl.region_enrichment`, which draws, for each group shown,
-        up to 3 motifs at an adjusted p-value of at most 0.05, smallest p-value
-        first, each motif once. A row is named after its factor, or its id where
+        up to 3 of its motifs at an adjusted p-value of at most 0.05 that have a hit
+        in the region, smallest p-value first, each motif once. A motif named here
+        keeps its row even without a hit in the region, as ArchR keeps an empty
+        feature set's row. A row is named after its factor, or its id where
         two rows share a factor. Each hit is a triangle at its centre pointing
         along its strand, shaded from light at the motif's cut-off to black at its
         best possible score; for a table or a path, from the lowest to the highest

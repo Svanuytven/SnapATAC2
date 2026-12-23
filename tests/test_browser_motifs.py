@@ -153,15 +153,24 @@ def test_motif_row_from_match_motifs(tmp_path):
 def test_motif_row_from_enrichment_results(tmp_path, caplog):
     pytest.importorskip("matplotlib")
     adata = _data(tmp_path)
-    table = _positions([("chr1", 1200 + 100 * i, 1210 + 100 * i, "+", 5.0, f"m{i}", 0) for i in range(1, 7)])
+    table = _positions(
+        [("chr1", 1200 + 100 * i, 1210 + 100 * i, "+", 5.0, f"m{i}", 0) for i in range(1, 7)]
+        + [
+            ("chr1", 5000, 5010, "+", 9.0, "m0", 1),   # m0 only outside the region,
+            ("chr2", 1200, 1210, "+", 9.0, "m0", 2),   # and on another chromosome
+            ("chr1", 3995, 4015, "+", 9.0, "m7", 3),   # m7 overlaps it, centre outside
+        ]
+    )
 
     def result(rows):
         return pl.DataFrame(rows, schema=["id", "p-value", "adjusted p-value"], orient="row")
 
     enrichment = {
-        # Smallest p first, at most three, adjusted p at most 0.05.
+        # Smallest p first, at most three, adjusted p at most 0.05, among the motifs
+        # with a hit in the region: m0 and m7 have none there, so they give way.
         "A": result([("m1", 1e-4, 0.02), ("m2", 1e-3, 0.04), ("m3", 1e-5, 0.01),
-                     ("m4", 1e-2, 0.06), ("m6", 2e-3, 0.045)]),
+                     ("m4", 1e-2, 0.06), ("m6", 2e-3, 0.045), ("m0", 1e-9, 1e-7),
+                     ("m7", 1e-8, 1e-6)]),
         # m1 again, merged into its row.
         "B": result([("m1", 1e-6, 0.001), ("m5", 1e-4, 0.03)]),
         # Not shown, so not drawn.
@@ -176,6 +185,30 @@ def test_motif_row_from_enrichment_results(tmp_path, caplog):
                                      motif_hits=table, motifs=enrichment)
     assert "none of the groups shown" in caplog.text
     assert not any(t.get_text() == "Motifs" for t in fig.texts)
+    # A shown group whose enriched motifs have no hit in the region: no row, a warning.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        fig = snap.pl.browser_tracks(adata, REGION, groupby="grp", groups=["A"], motif_hits=table,
+                                     motifs={"A": result([("m0", 1e-9, 1e-7), ("m7", 1e-8, 1e-6)])})
+    assert "has a hit in the region" in caplog.text
+    assert not any(t.get_text() == "Motifs" for t in fig.texts)
+
+
+def test_a_named_motif_without_a_hit_keeps_its_row(tmp_path):
+    """As ArchR keeps the row of an empty feature set: a motif asked for by name is
+    drawn, empty, where it has no hit, so figures of several regions share their rows."""
+    pytest.importorskip("matplotlib")
+    adata = _data(tmp_path)
+    table = _positions([
+        ("chr1", 2000, 2008, "+", 3.0, "m2", 1),
+        ("chr1", 5000, 5010, "+", 9.0, "m4", 2),   # outside the region
+        ("chr1", 3995, 4015, "+", 9.0, "m4", 3),   # overlapping it, centre outside
+    ])
+    fig = snap.pl.browser_tracks(adata, REGION, groupby="grp", motif_hits=table,
+                                 motifs=["m4", "m2"])
+    ax = _motif_axis(fig)
+    assert _row_names(ax) == ["m4", "m2"]
+    assert _triangles(ax) == [(2004.0, 0.0, ">")]
 
 
 def test_no_motif_row_without_motif_hits(tmp_path):
