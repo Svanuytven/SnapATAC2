@@ -603,6 +603,9 @@ def _motif_table(motif_hits):
 def _motif_rows(motif_hits, motifs, chrom: str, start: int, end: int, show):
     """The motif rows to draw, top to bottom, as (label, hit centres, forward strand,
     shade from 0 at the cut-off to 1 at the best score), and the panel's note."""
+    from collections.abc import Mapping
+
+    import pandas as pd
     import polars as pl
 
     if motif_hits is None:
@@ -614,11 +617,19 @@ def _motif_rows(motif_hits, motifs, chrom: str, start: int, end: int, show):
             "motif_hits needs motifs: motif ids or names, or the result of "
             "tl.region_enrichment."
         )
+    if isinstance(motifs, (pd.DataFrame, pl.DataFrame)):
+        raise TypeError(
+            "motifs takes motif ids or names, or the dict tl.region_enrichment returns, "
+            "not a table."
+        )
     source, var, pvalue = _motif_table(motif_hits)
     frame = pl.scan_parquet(source) if isinstance(source, Path) else source.lazy()
     in_view = (pl.col("chrom") == chrom) & (pl.col("start") < end) & (pl.col("end") > start)
 
-    enriched = isinstance(motifs, dict) or hasattr(motifs, "keys")
+    # A pandas Series of ids has `keys` too, but is a list of motifs.
+    enriched = isinstance(motifs, Mapping) or (
+        hasattr(motifs, "keys") and not isinstance(motifs, pd.Series)
+    )
     if not enriched:
         wanted = [motifs] if isinstance(motifs, str) else [str(m) for m in motifs]
         if var is not None:

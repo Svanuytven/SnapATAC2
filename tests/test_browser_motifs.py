@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import polars as pl
 import pytest
 
@@ -235,6 +236,21 @@ def test_motif_row_height_and_names(tmp_path):
         snap.pl.browser_tracks(adata, REGION, groupby="grp", height_ratios=(10, 3))
 
 
+@pytest.mark.parametrize(
+    "kind", [list, tuple, np.array, pd.Series, pd.Index, pl.Series],
+    ids=["list", "tuple", "numpy", "pandas-Series", "pandas-Index", "polars-Series"],
+)
+def test_motifs_as_any_sequence(tmp_path, kind):
+    """A pandas Series has `keys`, like the dict of enrichment results, and was once
+    read as one, drawing nothing."""
+    pytest.importorskip("matplotlib")
+    adata = _data(tmp_path)
+    table = _positions([("chr1", 1200, 1210, "+", 5.0, "m1", 0), ("chr1", 2000, 2008, "+", 3.0, "m2", 1)])
+    fig = snap.pl.browser_tracks(adata, REGION, groupby="grp", motif_hits=table,
+                                 motifs=kind(["m2", "m1"]))
+    assert _row_names(_motif_axis(fig)) == ["m2", "m1"]
+
+
 def test_two_motifs_of_one_factor_are_named_by_id(tmp_path):
     pytest.importorskip("matplotlib")
     adata = _data(tmp_path)
@@ -261,6 +277,9 @@ def test_motif_arguments_are_checked(tmp_path):
         snap.pl.browser_tracks(adata, REGION, groupby="grp", motif_hits=table, motifs=["m9"])
     with pytest.raises(TypeError, match="motif_hits must be"):
         snap.pl.browser_tracks(adata, REGION, groupby="grp", motif_hits=3, motifs=["m1"])
+    for frame in (pl.DataFrame({"id": ["m1"]}), pd.DataFrame({"id": ["m1"]})):
+        with pytest.raises(TypeError, match="not a table"):
+            snap.pl.browser_tracks(adata, REGION, groupby="grp", motif_hits=table, motifs=frame)
     fasta = tmp_path / "genome.fa"
     fasta.write_text("".join(f">{c}\n{'ACGT' * (n // 4)}\n" for c, n in CHROM_SIZES.items()))
     no_file = snap.tl.match_motifs(["chr1:1000-1100"], [_sharp("x", "ACGTAC")], fasta)
