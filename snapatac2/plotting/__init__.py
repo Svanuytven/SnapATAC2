@@ -538,7 +538,11 @@ def motif_enrichment(
     sign = np.sign(fc[:, passed])
     pvals = np.vstack([df['p-value'].to_numpy()[passed] for df in enrichment.values()])
     minval = np.min(pvals[np.nonzero(pvals)])
-    pvals = np.clip(pvals, minval, None)
+    # A p-value of 1, which a group lacking a motif gets, would give log(0) and stop the
+    # clustering; hold it at the largest p-value below 1, as 0 is held at the smallest above 0.
+    below_one = pvals[pvals < 1]
+    maxval = below_one.max() if below_one.size else 0.5
+    pvals = np.clip(pvals, minval, maxval)
     pvals = sign * np.log(-np.log10(pvals))
 
     df = pd.DataFrame(

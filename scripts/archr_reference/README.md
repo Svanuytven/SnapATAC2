@@ -17,6 +17,7 @@ is involved. 127 cells pass QC (B 45, M 33, T 49).
 | `01_pseudobulk_rules.R` | ArchR's replicate rules on 14 synthetic cases; no data, a few seconds |
 | `02_archr_reference.R` | The ArchR run on PBSmall and the export; about 3 min, 1 core, under 8 GB |
 | `03_check_reference.py` | Recomputes what it can from the fragment file and the export, without R |
+| `04_motif_matching.R` | After `02`: the peaks' sequences, and motifmatchr's matches with the background subtracted as in motifmatchr 1.36.1, for `tl.match_motifs`; about 3 min |
 | `run_archr_reference.sh` | Slurm job that runs 01, 02 and 03 |
 
 ## Requirements
@@ -102,6 +103,7 @@ Conventions:
 | `markers/` | `markers`, `matched_cells`, `bias_values` | Statistics per test (wilcoxon, ttest, binomial), group and peak; the matched foreground and background cells; the bias values and quantiles used for matching |
 | `motifs/` | `pwms`, `motifs`, `positions`, `matches.mtx` | CIS-BP v2 PWMs as stored and as probabilities, the scan background, motif positions in peaks, the peak × motif match matrix |
 | | `enrichment`, `enrichment_peak_sets` | Hypergeometric enrichment per cutoff, background (`all`, `bgdPeaks`) and group, and the marker peaks each cutoff selects |
+| | `peak_sequences.fa.gz`, `motifmatchr_fixed_counts`, `motifmatchr_fixed_positions` | From `04`: each peak's hg19 sequence as its own record, and motifmatchr's matches with corrected scores, counts for all 870 motifs and positions for 40 |
 | `chromvar/` | `background_peaks`, `peak_bias` | 50 background peaks per peak; the insertions and GC they were matched on |
 | | `deviations`, `z`, `variability` | ArchR's chromVAR output |
 | | `chromvar_package_deviations`, `chromvar_package_z` | The chromVAR package on the same inputs |
@@ -161,6 +163,6 @@ and called `01`, `02` and `03` by hand.
 The scripts and this README go to `scripts/archr_reference/`. `reference/` goes to
 `tests/data/archr_reference/`, together with `check_report.txt`. It is about 25 MB; the largest
 files are `motifs/positions.tsv` (4 MB), `annotation/exons.tsv` (2.6 MB),
-`markers/markers.tsv` (2.2 MB) and the four chromVAR tables (2 MB each). Copy it as plain text. Compressing is awkward in this repository: `.gitignore` ignores `*.gz` and
-`.gitattributes` sends `*.gz` to Git LFS. `OUT/work/` (the ArchR project, logs and the track
+`markers/markers.tsv` (2.2 MB) and the four chromVAR tables (2 MB each). Copy it as plain text. `.gitignore` ignores `*.gz`, so a gzipped file needs an exception there,
+as `motifs/peak_sequences.fa.gz` has (`.gitattributes` keeps `*.gz` out of Git LFS). `OUT/work/` (the ArchR project, logs and the track
 PDFs) does not go into the fork.

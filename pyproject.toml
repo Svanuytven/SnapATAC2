@@ -51,6 +51,7 @@ include = [
   { path = "snapatac2/llms.txt", format = ["sdist", "wheel"] },
   { path = "snapatac2/examples/**/*", format = ["sdist", "wheel"] },
   { path = "snapatac2/datasets.yaml", format = ["sdist", "wheel"] },
+  { path = "snapatac2/data/**/*", format = ["sdist", "wheel"] },
 ]
 
 [project.urls]

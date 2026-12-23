@@ -265,3 +265,63 @@ def Meuleman_2020() -> list[PyDNAMotif]:
         motif.name = motif.id.split('_')[0]
         motif.family = motif.id.split('+')[-1]
     return motifs
+
+
+def chromvar_motifs(species: Literal["human", "mouse"] = "human") -> list[PyDNAMotif]:
+    """Load ArchR's default CIS-BP motifs, for human or mouse.
+
+    These are chromVARmotifs' `human_pwms_v2` (870 motifs) and `mouse_pwms_v2`
+    (884), the sets ArchR's `addMotifAnnotations` uses with its default
+    `motifSet = "cisbp"` (`R/AnnotationPeaks.R`, lines 362 and 460-482). They come
+    from CIS-BP [Weirauch14]_ and ship with SnapATAC2, so no download is needed. Use
+    them with :func:`~snapatac2.tl.match_motifs` to compare with ArchR, or for mm10.
+
+    Anti-Patterns
+    -------------
+    - Do NOT mix these with :func:`cis_bp` in one scan: the two collections hold
+      different versions of the same factors' motifs under different ids.
+    - Do NOT expect one motif per factor. Ids are unique, names are not; ArchR keeps
+      every motif.
+
+    Parameters
+    ----------
+    species : {"human", "mouse"}, default: "human"
+        Which set to load.
+
+    Returns
+    -------
+    list[PyDNAMotif]
+        The motifs in chromVARmotifs' order. `id` is the name ArchR gives each motif,
+        the factor and its index in that order (such as `TBR1_786`), so results line up
+        with ArchR's; `name` is the factor. The probabilities are chromVARmotifs'
+        log-odds against 0.25 turned back into probabilities, to 12 digits. Each
+        motif's CIS-BP id is in the table `chromvar_{species}_pwms_v2.ids.tsv.gz`
+        beside the motif file, in the package's `data/motifs` folder.
+
+    Raises
+    ------
+    ValueError
+        If `species` is not "human" or "mouse".
+
+    See Also
+    --------
+    :func:`~snapatac2.tl.match_motifs`: find motif matches in peaks.
+    :func:`cis_bp`: SnapATAC2's own CIS-BP collection, human only.
+
+    Examples
+    --------
+    >>> import snapatac2 as snap
+    >>> motifs = snap.datasets.chromvar_motifs("mouse")
+    >>> len(motifs)
+    884
+    """
+    from importlib import resources
+
+    files = {"human": "chromvar_human_pwms_v2.meme.gz", "mouse": "chromvar_mouse_pwms_v2.meme.gz"}
+    if species not in files:
+        raise ValueError(f'species must be "human" or "mouse", not {species!r}')
+    from snapatac2._snapatac2 import read_motifs
+
+    resource = resources.files("snapatac2").joinpath("data", "motifs", files[species])
+    with resources.as_file(resource) as path:
+        return read_motifs(str(path))

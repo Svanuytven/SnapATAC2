@@ -106,7 +106,7 @@ impl DNAMotif {
         todo!()
     }
 
-    fn add_pseudocount(&mut self, pseudocount: f64) {
+    pub(crate) fn add_pseudocount(&mut self, pseudocount: f64) {
         self.probability.iter_mut().for_each(|ps| {
             ps.iter_mut().for_each(|p| {
                 if *p == 0.0 {
@@ -163,11 +163,10 @@ impl DNAMotif {
                 b'C' | b'c' => (self.probability[cur_pos][1] / bg.0[1]).ln(),
                 b'G' | b'g' => (self.probability[cur_pos][2] / bg.0[2]).ln(),
                 b'T' | b't' => (self.probability[cur_pos][3] / bg.0[3]).ln(),
-                b'N' | b'n' => 0.0,
-                _ => panic!(
-                    "invalid nucleotide: {}",
-                    String::from_utf8(vec![seq[cur_pos + start]]).unwrap()
-                ),
+                // N and every other letter (IUPAC codes such as R or Y, which some
+                // assemblies hold) say nothing about the base, so they score 0. A panic
+                // here used to stop the caller with a PanicException.
+                _ => 0.0,
             };
             cur_match += sc;
             let cur_best = cur_match + remain_best[cur_pos];
