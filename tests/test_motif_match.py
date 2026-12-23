@@ -199,7 +199,7 @@ def test_result_layout(peak_fasta, peaks, human, tmp_path):
     assert hits.X.dtype == bool and sp.issparse(hits.X)
     assert list(hits.obs_names) == regions[:200]
     assert list(hits.var_names) == [m.id for m in motifs]
-    assert list(hits.var.columns) == ["name", "family", "width", "threshold", "n_peaks"]
+    assert list(hits.var.columns) == ["name", "family", "width", "threshold", "max_score", "n_peaks"]
     assert hits.var["width"].tolist() == [m.width for m in motifs]
     # GC over the whole peak, as ArchR's peak GC.
     seq = {}
@@ -221,7 +221,12 @@ def test_result_layout(peak_fasta, peaks, human, tmp_path):
     assert (positions["end"] - positions["start"]).to_list() == [width[m] for m in positions["motif"]]
     assert set(positions["strand"].unique()) == {"+", "-"}
     threshold = dict(zip(hits.var_names, hits.var["threshold"]))
-    assert all(s >= threshold[m] for s, m in zip(positions["score"], positions["motif"]))
+    best = dict(zip(hits.var_names, hits.var["max_score"]))
+    assert all(threshold[m] <= s <= best[m] + 1e-12 for s, m in zip(positions["score"], positions["motif"]))
+    # The best score is each position's best log-odds, summed.
+    bg = info["background"]
+    p0 = motifs[0].probability / motifs[0].probability.sum(axis=1, keepdims=True)
+    assert hits.var["max_score"].iloc[0] == pytest.approx(np.log(p0 / bg).max(axis=1).sum(), abs=1e-9)
 
     # The result writes to h5ad and reads back.
     hits.write(tmp_path / "hits.h5ad")

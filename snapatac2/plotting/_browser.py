@@ -24,9 +24,19 @@ _MINUS = "#006400"
 _PEAK = "#696969"
 _SHADE = "#bebebe"
 
-# Heights of the coverage, gene and peak panels, top to bottom, as Signac's
-# `CoveragePlot` hands them to `CombineTracks`.
-_HEIGHTS = (10, 3, 1)
+# Heights of the coverage, gene, peak and motif panels, top to bottom: the first
+# three as Signac's `CoveragePlot` hands them to `CombineTracks`. The peak and motif
+# panels take theirs once per row.
+_HEIGHTS = (10, 3, 1, 1)
+
+# A motif match is shaded from this share of Matplotlib's "Greys", at the motif's
+# cut-off, to black, at its best possible score.
+_MOTIF_LIGHT = 0.3
+
+# With enrichment results, each shown group brings at most this many motifs at an
+# adjusted p-value at most `_MOTIF_FDR`.
+_MOTIFS_PER_GROUP = 3
+_MOTIF_FDR = 0.05
 
 # A smoothed track is drawn from at most this many points per group.
 _MAX_POINTS = 4000
@@ -516,6 +526,152 @@ def _signif(value: float) -> str:
     return np.format_float_positional(float(f"{value:.3g}"), trim="-")
 
 
+def _short_float(value: float) -> str:
+    """A p-value as people write it: 5e-5, not 5e-05 or 0.00005."""
+    mantissa, _, exponent = (f"{value:.3g}" if value >= 1e-3 else f"{value:.2e}").partition("e")
+    if not exponent:
+        return mantissa
+    if "." in mantissa:
+        mantissa = mantissa.rstrip("0").rstrip(".")
+    return f"{mantissa}e{int(exponent)}"
+
+
+def _enriched_motifs(enrichment, show) -> list[str]:
+    """For each shown group with results, its motifs at adjusted p <= 0.05, smallest p
+    first, at most three; repeats merged, in order of first appearance."""
+    import polars as pl
+
+    present = [g for g in show if g in enrichment]
+    if not present:
+        logging.warning(
+            "The enrichment results hold none of the groups shown, so no motif row is drawn."
+        )
+    chosen = []
+    for g in present:
+        table = enrichment[g]
+        if not isinstance(table, pl.DataFrame):
+            table = pl.from_pandas(table)
+        top = (
+            table.filter(pl.col("adjusted p-value") <= _MOTIF_FDR)
+            .sort(["p-value", "id"])
+            .get_column("id")
+            .head(_MOTIFS_PER_GROUP)
+            .to_list()
+        )
+        chosen += [str(m) for m in top]
+    return list(dict.fromkeys(chosen))
+
+
+def _motif_table(motif_hits):
+    """Where the hits are, the motifs' `var` table if known, and the p-value they were
+    matched at if known."""
+    import pandas as pd
+    import polars as pl
+
+    if hasattr(motif_hits, "uns") and hasattr(motif_hits, "var"):
+        info = motif_hits.uns["motif_matching"] if "motif_matching" in motif_hits.uns else None
+        if info is None or info.get("positions_file") is None:
+            raise ValueError(
+                "motif_hits holds no positions file: run tl.match_motifs with positions_file."
+            )
+        var = motif_hits.var
+        if not isinstance(var, pd.DataFrame):
+            var = var[:].to_pandas().set_index(pd.Index(list(motif_hits.var_names)))
+        return Path(str(info["positions_file"])), var, float(info["pvalue"])
+    if isinstance(motif_hits, (str, Path)):
+        return Path(motif_hits), None, None
+    if isinstance(motif_hits, pd.DataFrame):
+        return pl.from_pandas(motif_hits), None, None
+    if isinstance(motif_hits, pl.DataFrame):
+        return motif_hits, None, None
+    raise TypeError(
+        "motif_hits must be the result of tl.match_motifs, the path of its positions "
+        f"file, or a table of positions, not {type(motif_hits).__name__}."
+    )
+
+
+def _motif_rows(motif_hits, motifs, chrom: str, start: int, end: int, show):
+    """The motif rows to draw, top to bottom, as (label, hit centres, forward strand,
+    shade from 0 at the cut-off to 1 at the best score), and the panel's note."""
+    import polars as pl
+
+    if motif_hits is None:
+        if motifs is not None:
+            raise ValueError("motifs needs motif_hits, the result of tl.match_motifs.")
+        return [], None
+    if motifs is None:
+        raise ValueError(
+            "motif_hits needs motifs: motif ids or names, or the result of "
+            "tl.region_enrichment."
+        )
+    source, var, pvalue = _motif_table(motif_hits)
+    frame = pl.scan_parquet(source) if isinstance(source, Path) else source.lazy()
+
+    if isinstance(motifs, dict) or hasattr(motifs, "keys"):
+        chosen = _enriched_motifs(motifs, show)
+    else:
+        wanted = [motifs] if isinstance(motifs, str) else [str(m) for m in motifs]
+        if var is not None:
+            ids = [str(i) for i in var.index]
+            names = [str(n) for n in var["name"]] if "name" in var else ids
+        else:
+            ids = frame.select(pl.col("motif").unique()).collect().get_column("motif").to_list()
+            names = ids
+        known = set(ids)
+        chosen, unknown = [], []
+        for w in wanted:
+            if w in known:
+                chosen.append(w)
+            elif w in names:
+                chosen += [i for i, n in zip(ids, names) if n == w]
+            else:
+                unknown.append(w)
+        if unknown:
+            raise ValueError(f"motif_hits has no motif {', '.join(unknown)}.")
+        chosen = list(dict.fromkeys(chosen))
+    if not chosen:
+        return [], None
+
+    in_view = (
+        (pl.col("chrom") == chrom)
+        & (pl.col("start") < end)
+        & (pl.col("end") > start)
+        & pl.col("motif").is_in(chosen)
+    )
+    hits = (
+        frame.filter(in_view)
+        .select("motif", "start", "end", "strand", "score")
+        # A hit inside two overlapping peaks is listed once for each.
+        .unique(subset=["motif", "start", "strand"], keep="first", maintain_order=True)
+        .collect()
+    )
+    labels = {m: m for m in chosen}
+    if var is not None and "name" in var:
+        named = {m: str(var.loc[m, "name"]) for m in chosen}
+        counts = {}
+        for n in named.values():
+            counts[n] = counts.get(n, 0) + 1
+        # A factor with two motifs among the rows keeps their ids apart.
+        labels = {m: (n if counts[n] == 1 else m) for m, n in named.items()}
+    rows = []
+    for m in chosen:
+        mine = hits.filter(pl.col("motif") == m)
+        centres = (mine.get_column("start").to_numpy() + mine.get_column("end").to_numpy()) / 2
+        keep = (centres >= start) & (centres <= end)
+        score = mine.get_column("score").to_numpy()[keep]
+        forward = (mine.get_column("strand").to_numpy() == "+")[keep]
+        if var is not None and "max_score" in var:
+            lo, hi = float(var.loc[m, "threshold"]), float(var.loc[m, "max_score"])
+        elif score.size:
+            lo, hi = float(score.min()), float(score.max())
+        else:
+            lo = hi = 0.0
+        shade = np.clip((score - lo) / (hi - lo), 0.0, 1.0) if hi > lo else np.ones(score.size)
+        rows.append((labels[m], centres[keep], forward, shade))
+    note = "Sequence matches" + (f", p < {_short_float(pvalue)}" if pvalue is not None else "")
+    return rows, note
+
+
 _UNITS = {
     "cpm": "Insertions per million",
     "tss": "Insertions per 10$^4$ TSS insertions",
@@ -536,13 +692,15 @@ def browser_tracks(
     peaks="auto",
     genes=None,
     highlight: Sequence | None = None,
+    motif_hits=None,
+    motifs=None,
     bin_size: int = 100,
     normalize: Literal["cpm", "tss"] | None = "cpm",
     ylim: float | tuple[float, float] | None = 0.999,
     max_cells: int | None = None,
     seed: int = 0,
     palette: dict | Sequence | None = None,
-    height_ratios: tuple[float, float, float] | None = None,
+    height_ratios: Sequence[float] | None = None,
     style: Literal["signac", "archr"] = "signac",
     out_file: Path | str | None = None,
 ):
@@ -550,8 +708,9 @@ def browser_tracks(
 
     Tn5 insertion coverage of each group on one shared scale, with genes and
     called peaks under it, as ArchR's `plotBrowserTrack` and Signac's
-    `CoveragePlot` draw it. The figure is Matplotlib's, and a PDF keeps its text
-    editable. Install ``matplotlib`` before calling it.
+    `CoveragePlot` draw it, and optionally a row of motif matches per motif under
+    the peaks. The figure is Matplotlib's, and a PDF keeps its text editable.
+    Install ``matplotlib`` before calling it.
 
     The layout is Signac's whatever the `style`: filled coverage in panels that
     touch, group names in strips on the left, the shared range in the axis
@@ -620,6 +779,8 @@ def browser_tracks(
       summed its cells. The call raises rather than ignore one of them.
     - Do NOT use `normalize="tss"` before :func:`~snapatac2.metrics.tsse`, which
       writes the `obs["n_tss_insertions"]` it divides by.
+    - Do NOT read the motif row as binding. It marks sequence matches, which
+      fall at a fixed rate per base whether or not anything binds there.
     - Do NOT normalize stored `tracks` by TSS unless
       :func:`~snapatac2.ex.pseudobulk_coverage` was given the same `groupby` as
       here. The TSS insertions are summed over this `groupby`'s cells, while a
@@ -662,6 +823,21 @@ def browser_tracks(
     highlight
         Regions to shade across the coverage, as Signac does, each as `region`
         is given, or as a ``(start, end)`` pair on the drawn chromosome.
+    motif_hits
+        Motif matches to draw under the peaks: the result of
+        :func:`~snapatac2.tl.match_motifs` run with `positions_file`, the path of
+        that file, or a table with its columns. Only the hits in the region are
+        read. None draws no motif row.
+    motifs
+        Which motifs to draw, one row each, with `motif_hits`: motif ids or factor
+        names (a name draws every motif of that factor), or the result of
+        :func:`~snapatac2.tl.region_enrichment`, which draws, for each group shown,
+        up to 3 motifs at an adjusted p-value of at most 0.05, smallest p-value
+        first, each motif once. A row is named after its factor, or its id where
+        two rows share a factor. Each hit is a triangle at its centre pointing
+        along its strand, shaded from light at the motif's cut-off to black at its
+        best possible score; for a table or a path, from the lowest to the highest
+        score drawn of that motif.
     bin_size
         Width in base pairs over which insertions are summed: a window sliding
         along the region with ``style="signac"`` (Signac's `window`), fixed
@@ -685,9 +861,11 @@ def browser_tracks(
         groups. Default: ggplot2's hue palette, keyed on every group in
         `groupby`, so a group keeps its colour when others are left out.
     height_ratios
-        Heights of the coverage, gene and peak panels, top to bottom. None is
-        Signac's: 10, 3 and 1. The coverage panel grows past 10 groups and the
-        gene panel past two rows of genes, so neither gets crowded.
+        Heights of the coverage, gene, peak and motif panels, top to bottom; the
+        peak and motif heights are per row, and a fourth value may be left out.
+        None is Signac's 10, 3 and 1, and 1 per motif row. The coverage panel
+        grows past 10 groups and the gene panel past two rows of genes, so
+        neither gets crowded.
     style
         ``"signac"`` or ``"archr"``: how the coverage is summed, as described
         above.
@@ -742,6 +920,13 @@ def browser_tracks(
     if not show:
         raise ValueError("There are no groups to draw.")
 
+    heights = tuple(height_ratios) if height_ratios is not None else _HEIGHTS
+    if len(heights) == 3:
+        heights = (*heights, _HEIGHTS[3])
+    if len(heights) != 4:
+        raise ValueError(f"height_ratios takes 3 or 4 values, not {len(heights)}.")
+    motif_rows, motif_note = _motif_rows(motif_hits, motifs, chrom, start, end, show)
+
     counting = dict(tracks=tracks, normalize=normalize, max_cells=max_cells, seed=seed)
     if style == "signac":
         x, values = _window_values(
@@ -758,8 +943,9 @@ def browser_tracks(
         colours=_palette(palette, every, show),
         peak_sets=_peak_rows(adata, peaks, chrom, start, end, show),
         gene_table=gene_table, exon_table=exon_table, unit=_UNITS[normalize],
-        heights=height_ratios if height_ratios is not None else _HEIGHTS,
+        heights=heights,
         highlights=_highlights(highlight, chrom, start, end),
+        motif_rows=motif_rows, motif_note=motif_note,
     )
 
     if out_file is not None:
@@ -770,7 +956,7 @@ def browser_tracks(
 
 
 def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
-          gene_table, exon_table, unit, heights, highlights):
+          gene_table, exon_table, unit, heights, highlights, motif_rows=(), motif_note=None):
     """Signac's figure: `CoverageTrack`, `AnnotationPlot` and `PeakPlot` stacked
     by `CombineTracks`, in the `theme_classic` of ggplot2 they are drawn with.
 
@@ -783,7 +969,11 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
     With `tiles`, `x` holds tile edges and each value is drawn flat across its
     tile, as ArchR's bars; otherwise `x` holds the thinned points of a window
     sliding along the region.
+
+    Motif rows, which Signac does not draw, go under the peaks, one per motif,
+    named in the strip column as the peak sets are.
     """
+    import matplotlib
     import matplotlib.ticker
     from matplotlib.collections import LineCollection
     from matplotlib.figure import Figure
@@ -803,6 +993,7 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
     title_pt = 2 * title_size
     axis_pt = margin + title_pt + 2.75 + tick_len
     names = list(show) + ([p[0] for p in peak_sets] if len(peak_sets) > 1 else [])
+    names += [r[0] for r in motif_rows]
     strip_pt = 2 * 4.4 + max(_text_width(g, small_size) for g in names)
     left_pt = axis_pt + strip_pt
     panel_pt = width_pt - left_pt - 3 * margin
@@ -823,6 +1014,8 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
         blocks.append(heights[1] * max(1.0, (n_gene_rows - 0.5) / 1.6))
     if peak_sets:
         blocks.append(heights[2] * len(peak_sets))
+    if motif_rows:
+        blocks.append(heights[3] * len(motif_rows))
     height_in = max(3.0, 0.35 * sum(blocks) + 0.8)
     height_pt = height_in * 72
     below_pt = tick_len + 2.2 + 1.2 * small_size + 2.75 + 1.2 * title_size + margin
@@ -886,11 +1079,11 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
             ax.axvspan(a, b, color=_SHADE, alpha=0.2, linewidth=0)
     side_title(f"{unit}\n(range {_signif(y0)} - {_signif(y1)})", spans[0][0], spans[0][1])
 
-    k = len(show)
+    k, block = len(show), 1
     if gene_rows:
         ax = axes[k]
-        top, h = spans[1]
-        k += 1
+        top, h = spans[block]
+        k, block = k + 1, block + 1
         side_title("Genes", top, h)
         # Rows count up from 1 at the bottom, each label 0.2 above its gene,
         # in the limits AnnotationPlot sets, padded by ggplot2's 5%.
@@ -935,7 +1128,8 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
 
     if peak_sets:
         ax = axes[k]
-        top, h = spans[-1]
+        top, h = spans[block]
+        k, block = k + 1, block + 1
         side_title("Peaks", top, h)
         n = len(peak_sets)
         # One row per set, the first on top. One set sits mid-panel, where
@@ -949,6 +1143,28 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
                 colors=colour, linewidths=2 * _GG_LINE, capstyle="butt"))
             if n > 1:
                 strip(ax, name, y=y, coords="data")
+
+    if motif_rows:
+        ax = axes[k]
+        top, h = spans[block]
+        side_title("Motifs", top, h)
+        n = len(motif_rows)
+        ax.set_ylim(-0.5, n - 0.5)
+        greys = matplotlib.colormaps["Greys"]
+        # Triangles a little taller than the gene labels, or 60% of a crowded row.
+        side = min(1.2 * gene_size, 0.6 * h / n)
+        for r, (name, centres, forward, shade) in enumerate(motif_rows):
+            y = n - 1 - r
+            fill = greys(_MOTIF_LIGHT + (1 - _MOTIF_LIGHT) * shade)
+            for strand, marker in ((forward, ">"), (~forward, "<")):
+                if strand.any():
+                    ax.scatter(centres[strand], np.full(strand.sum(), y), marker=marker,
+                               s=side ** 2, c=fill[strand], linewidths=0)
+            strip(ax, name, y=y, coords="data")
+        if motif_note:
+            ax.annotate(motif_note, xy=(1, 1), xycoords="axes fraction", xytext=(0, 1),
+                        textcoords="offset points", ha="right", va="bottom",
+                        fontsize=0.8 * small_size, color=grey30)
 
     axes[0].set_xlim(start, end)
     last = axes[-1]

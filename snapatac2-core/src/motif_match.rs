@@ -554,6 +554,8 @@ pub struct MatchOutput {
     pub indices: Vec<u32>,
     /// The score cut-off of each motif.
     pub thresholds: Vec<f64>,
+    /// The best score each motif can reach, on either strand.
+    pub max_scores: Vec<f64>,
     /// The G + C share of each region over its whole length, N included, as ArchR's
     /// peak `GC`. NaN for an empty region.
     pub gc: Vec<f64>,
@@ -813,6 +815,7 @@ pub fn match_motifs(
         indptr,
         indices,
         thresholds: prepared.iter().map(|m| m.threshold).collect(),
+        max_scores: prepared.iter().map(|m| m.forward.max_score()).collect(),
         gc,
         background: bg,
         n_hits,

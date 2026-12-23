@@ -93,7 +93,8 @@ def match_motifs(
         G + C share over its whole length, N included, as ArchR's peak `GC` and
         :func:`annotate_peaks`' `gc`. `var` has `name` (the id for a motif without
         one), `family` (categorical, missing where the motif file has none), `width`,
-        the score `threshold` and `n_peaks`, the number of peaks with a hit.
+        the score `threshold`, the best score the motif can reach (`max_score`) and
+        `n_peaks`, the number of peaks with a hit.
         `uns["motif_matching"]` records `pvalue`, the `background` used (A, C, G, T),
         the `fasta`, the total `n_hits` and, if written, the `positions_file`.
 
@@ -169,6 +170,7 @@ def match_motifs(
             "family": pd.Categorical([m.family for m in motifs]),
             "width": np.array([m.width for m in motifs], dtype=np.int64),
             "threshold": np.asarray(out["thresholds"], dtype=np.float64),
+            "max_score": np.asarray(out["max_scores"], dtype=np.float64),
             "n_peaks": np.asarray(x.sum(axis=0)).ravel().astype(np.int64),
         },
         index=pd.Index(ids, dtype=str),

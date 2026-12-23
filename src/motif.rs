@@ -578,6 +578,7 @@ fn match_output<'py>(py: Python<'py>, out: motif_match::MatchOutput) -> Result<B
     d.set_item("indptr", out.indptr.into_pyarray(py))?;
     d.set_item("indices", out.indices.into_pyarray(py))?;
     d.set_item("thresholds", out.thresholds.into_pyarray(py))?;
+    d.set_item("max_scores", out.max_scores.into_pyarray(py))?;
     d.set_item("gc", out.gc.into_pyarray(py))?;
     d.set_item("background", out.background.to_vec())?;
     d.set_item("n_hits", out.n_hits)?;
@@ -588,7 +589,8 @@ fn match_output<'py>(py: Python<'py>, out: motif_match::MatchOutput) -> Result<B
 /// `snapatac2.tl.match_motifs`, which documents the method.
 ///
 /// Returns a dict with the regions x motifs matrix as CSR arrays (`indptr`,
-/// `indices`), each motif's score cut-off (`thresholds`), each region's GC share
+/// `indices`), each motif's score cut-off (`thresholds`) and best possible score
+/// (`max_scores`), each region's GC share
 /// (`gc`), the background used (`background`, A/C/G/T) and the number of hits
 /// (`n_hits`). With `background=None` the background is the base composition of
 /// the regions.
