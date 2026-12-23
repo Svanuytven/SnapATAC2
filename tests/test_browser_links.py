@@ -37,7 +37,7 @@ PAIRS = pl.DataFrame({
               "chr1:3700-3900", "chr1:4500-4700", "chr1:4500-4700"],
     "distance": [400, 1800, 700, 1500, 800, 3000, 800],
     "correlation": [0.9, 0.55, -0.3, 0.7, 0.45, 0.8, 0.6],
-    "p_value": [0.01] * 7, "fdr": [0.05] * 7,
+    "fdr": [0.05] * 7,
 })
 HITS = pl.DataFrame(
     [("chr1", 1150, 1160, "+", 9.0, "m1", 0),   # FWD's promoter peak
@@ -47,6 +47,21 @@ HITS = pl.DataFrame(
      ("chr1", 2700, 2710, "+", 8.0, "m3", 9)],  # in no peak of the table
     schema=["chrom", "start", "end", "strand", "score", "motif", "peak"], orient="row",
 )
+
+
+# Links in the format of tl.peak_to_gene_links: from expression, no promoter rows.
+EXPRESSION = pl.DataFrame({
+    "peak": ["chr1:2900-3100", "chr1:1500-1700", "chr1:2200-2400", "chr1:3700-3900"],
+    "gene": ["FWD", "FWD", "REV", "FWD"],
+    "tss": [1200, 1200, 3899, 1200],
+    "link": ["expression"] * 4,
+    "via": pl.Series([None] * 4, dtype=pl.String),
+    "correlation": [0.6, 0.95, 0.7, 0.4],
+    "fdr": [0.1, 0.01, 0.05, 0.5],
+    "distance": [1799, 399, 1600, 2599],
+    "variance_quantile_peak": [0.5] * 4,
+    "variance_quantile_gene": [0.5] * 4,
+})
 
 
 def _gene_links(min_correlation=0.5):
@@ -214,6 +229,28 @@ def test_linked_to_keeps_the_genes_links_and_the_hits_in_its_linked_peaks(adata)
     assert _motif_rows(fig)[0] == {"m1": [1555.0], "m2": [2955.0]}
 
 
+def test_expression_links_are_drawn_and_give_linked_to_its_peaks(adata):
+    """tl.peak_to_gene_links' rows, link "expression", run from the peak's centre
+    to the TSS like co-accessible gene links, and with `linked_to` its linked peaks
+    alone hold the hits kept: that table has no promoter rows."""
+    fig = _figure(adata, links=EXPRESSION)
+    expected = [(CENTRE["chr1:2900-3100"], 1200, 0.6),
+                (CENTRE["chr1:2200-2400"], 3899, 0.7),
+                (CENTRE["chr1:1500-1700"], 1200, 0.95)]
+    assert _arcs(fig) == [(a, b, _colour(r)) for a, b, r in expected]
+    fig = _figure(adata, links=EXPRESSION, linked_to="FWD", motif_hits=HITS, motifs=["m1", "m2"])
+    assert [(a, b) for a, b, _ in _arcs(fig)] == [(CENTRE["chr1:2900-3100"], 1200),
+                                                  (CENTRE["chr1:1500-1700"], 1200)]
+    # 1100-1300 is FWD's promoter peak, but not a linked peak of this table.
+    assert _motif_rows(fig)[0] == {"m1": [1555.0], "m2": [2955.0]}
+    # Joined to tl.link_peaks_to_genes' table, both kinds are drawn.
+    both = pl.concat([_gene_links(), EXPRESSION], how="diagonal")
+    fig = _figure(adata, links=both, linked_to="FWD")
+    expected = [(CENTRE["chr1:2900-3100"], 1200, 0.55), (CENTRE["chr1:2900-3100"], 1200, 0.6),
+                (CENTRE["chr1:1500-1700"], 1200, 0.9), (CENTRE["chr1:1500-1700"], 1200, 0.95)]
+    assert _arcs(fig) == [(a, b, _colour(r)) for a, b, r in expected]
+
+
 def test_linked_to_picks_enriched_motifs_by_their_hits_in_linked_peaks(adata, caplog):
     enrichment = pl.DataFrame({"id": ["m1", "m2", "m3"], "p-value": [1e-5, 1e-6, 1e-7],
                                "adjusted p-value": [0.01, 0.01, 0.01]})
@@ -351,7 +388,7 @@ def test_height_ratios_take_the_links_height(adata):
 
 @pytest.mark.parametrize("kwargs, error, message", [
     ({"linked_to": "FWD"}, ValueError, "linked_to needs links"),
-    ({"links": PAIRS, "linked_to": "FWD"}, ValueError, "tl.link_peaks_to_genes as links"),
+    ({"links": PAIRS, "linked_to": "FWD"}, ValueError, "tl.link_peaks_to_genes or tl.peak_to_gene_links as links"),
     ({"links": "gene_links", "linked_to": "NOPE"}, ValueError, "links has no gene 'NOPE'"),
     ({"links": PAIRS, "min_link_correlation": 2}, ValueError, "from -1 to 1"),
     ({"links": PAIRS, "min_link_correlation": -1.5}, ValueError, "from -1 to 1"),

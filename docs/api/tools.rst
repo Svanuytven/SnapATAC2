@@ -61,6 +61,7 @@ Co-accessibility and gene links
 
    tl.co_accessibility
    tl.link_peaks_to_genes
+   tl.peak_to_gene_links
 
 Motif analysis
 ~~~~~~~~~~~~~~

@@ -5,9 +5,9 @@ tests/data/archr_reference/coaccessibility/ comes from
 scripts/archr_reference/06_coaccessibility.R: ArchR's LSI embedding with each cell's
 nFrags, ArchR's 500 seed cells with their 20 nearest cells and the groups it kept, and
 ArchR's pairs with their correlations. R's draws cannot be reproduced, so the groups are
-checked from ArchR's own seed cells and the pairs from ArchR's own groups. The p-values
-replace ArchR's t-test, so they are checked against a direct computation and on synthetic
-data where the truth is known.
+checked from ArchR's own seed cells and the pairs from ArchR's own groups. The false
+discovery rates replace ArchR's t-test, so they are checked against a direct computation
+and on synthetic data where the truth is known.
 """
 from __future__ import annotations
 
@@ -22,13 +22,11 @@ import pytest
 import scipy.io
 import scipy.sparse as sp
 from anndata import AnnData
-from scipy.stats import chi2
 from scipy.stats import t as t_dist
 
 import snapatac2 as snap
 from snapatac2.tools import _coaccessibility as coa
 from snapatac2.tools._annotate_peaks import _annotate
-from snapatac2.tools._diff import _p_adjust_bh
 
 REF = Path(__file__).parent / "data" / "archr_reference"
 CO = REF / "coaccessibility"
@@ -132,28 +130,113 @@ def test_pairs_and_correlations_from_archrs_groups_equal_archrs(ref, from_archr_
     assert from_archr_groups["n_constant"] == 1
 
 
-def test_correlations_decoys_and_p_values_equal_a_direct_computation(ref, from_archr_groups):
-    pairs, chrom, groups = from_archr_groups["pairs"], from_archr_groups["chrom"], from_archr_groups["groups"]
-    z, constant = _numpy_group_matrix(ref["adata"].X, groups)
-    p1, p2, decoy = (pairs[k].astype(np.int64) for k in ("peak1", "peak2", "decoy"))
-    assert decoy.size == p1.size
+def _samples(pairs: dict, side: str) -> list[np.ndarray]:
+    values, offsets = pairs[side + "_sample"], pairs[side + "_sample_offsets"]
+    return [values[offsets[b]:offsets[b + 1]].astype(np.int64) for b in range(offsets.size - 1)]
+
+
+def direct_fdr_bounds(r, first, second, x, y, x_chrom, y_chrom, pairs, two_sided, slack=2e-6, tie=1e-5):
+    """The target-decoy FDR of each pair, from float64 decoys built from the
+    returned design: bounds, since a decoy within `slack` of a cut-off may fall on
+    either side of it in float32. A decoy within `tie` of a pair's correlation
+    counts as at it, as in the kernel.
+
+    `x` and `y` are groups x features, each feature centred and scaled to unit
+    length; `first` and `second` index their features for each pair.
+    """
+    b = int(pairs["n_bins"])
+    first_bin, second_bin = pairs["first_bin"], pairs["second_bin"]
+    first_sample, second_sample = _samples(pairs, "first"), _samples(pairs, "second")
+    stratum = first_bin[first] * b + second_bin[second]
+    n_in = np.bincount(stratum, minlength=b * b)
+    decoys = {}
+    for s in np.flatnonzero(n_in):
+        xs, ys = first_sample[s // b], second_sample[s % b]
+        d = x[:, xs].T @ y[:, ys]
+        decoys[s] = np.sort(d[x_chrom[xs][:, None] != y_chrom[ys][None, :]])
+
+    def expected(t, up, shift):
+        total = 0.0
+        for s, d in decoys.items():
+            if up:
+                hits = d.size - np.searchsorted(d, t + shift, side="left")
+            else:
+                hits = np.searchsorted(d, t - shift, side="right")
+            total += n_in[s] * hits / d.size
+        return total
+
+    positive = (r >= 0) if two_sided else np.ones(r.size, dtype=bool)
+    order = np.argsort(r, kind="stable")
+    bounds = []
+    for shift in (slack, -slack):
+        rate = np.empty(r.size)
+        for i in range(r.size):
+            if positive[i]:
+                rate[i] = expected(r[i] - tie, True, shift) / (r >= r[i]).sum()
+            else:
+                rate[i] = expected(r[i] + tie, False, shift) / (r <= r[i]).sum()
+        q = np.empty(r.size)
+        up = order[positive[order]]
+        q[up] = np.minimum.accumulate(rate[up])
+        down = order[~positive[order]][::-1]
+        q[down] = np.minimum.accumulate(rate[down])
+        # Equal correlations share the lowest rate among them.
+        for idx in (up, down):
+            if idx.size:
+                values = r[idx]
+                for v in np.unique(values[np.r_[False, values[1:] == values[:-1]]]):
+                    tied = idx[values == v]
+                    q[tied] = q[tied].min()
+        bounds.append(np.minimum(q, 1.0))
+    return bounds[0], bounds[1]
+
+
+def test_correlations_decoys_and_fdr_equal_a_direct_computation(ref, from_archr_groups):
+    adata = ref["adata"]
+    chrom, groups = from_archr_groups["chrom"], from_archr_groups["groups"]
+    z, constant = _numpy_group_matrix(adata.X, groups)
+    _, centre, _ = coa._peak_positions(list(adata.var_names))
+    kernel, _ = coa._group_kernel(adata, groups, 2)
+    variances = kernel.variances()
+    member = sp.csr_matrix(
+        (np.ones(groups.size), (np.repeat(np.arange(len(groups)), groups.shape[1]), groups.ravel())),
+        shape=(len(groups), adata.n_obs),
+    )
+    sums = (member @ sp.csr_matrix(adata.X)).toarray()
+    logged = np.log2(sums / sums.sum(axis=1, keepdims=True) * 1e4 + 1)
+    np.testing.assert_allclose(variances, np.where(constant, 0, logged.var(axis=0, ddof=1)), rtol=1e-12, atol=1e-15)
+
+    pairs = {k: np.asarray(v) for k, v in kernel.pairs(chrom, centre, 100_000, 1).items()}
+    for key in ("peak1", "peak2", "distance", "correlation", "fdr"):
+        np.testing.assert_array_equal(pairs[key], from_archr_groups["pairs"][key])
+    p1, p2 = pairs["peak1"].astype(np.int64), pairs["peak2"].astype(np.int64)
     np.testing.assert_allclose(pairs["correlation"], (z[:, p1] * z[:, p2]).sum(axis=0), atol=1e-6)
-    np.testing.assert_allclose(pairs["decoy_correlation"], (z[:, p1] * z[:, decoy]).sum(axis=0), atol=1e-6)
-    # Each decoy is a peak on another chromosome that varies across groups ...
-    assert (chrom[decoy] != chrom[p1]).all()
-    assert not constant[decoy].any()
-    # ... drawn uniformly from them.
-    for c in np.unique(chrom):
-        pool = np.flatnonzero((chrom != c) & ~constant)
-        drawn = np.searchsorted(pool, decoy[chrom[p1] == c])
-        counts = np.bincount(drawn, minlength=pool.size)
-        expected = counts.sum() / pool.size
-        assert chi2.sf(((counts - expected) ** 2 / expected).sum(), pool.size - 1) > 1e-3
-    # p = (1 + decoys at or above r) / (1 + decoys); fdr is Benjamini-Hochberg.
-    decoys = np.sort(pairs["decoy_correlation"])
-    at_or_above = decoys.size - np.searchsorted(decoys, pairs["correlation"], side="left")
-    np.testing.assert_array_equal(pairs["p_value"], (1 + at_or_above) / (1 + decoys.size))
-    np.testing.assert_allclose(pairs["fdr"], _p_adjust_bh(pairs["p_value"]), rtol=1e-12, atol=0)
+
+    # Both ends share one set of bins: equal-count bins of the paired peaks by variance.
+    b = int(pairs["n_bins"])
+    assert b == 20
+    np.testing.assert_array_equal(pairs["first_bin"], pairs["second_bin"])
+    pool = np.unique(np.concatenate([p1, p2]))
+    by_variance = pool[np.lexsort((pool, variances[pool]))]
+    expected_bin = np.full(adata.n_vars, -1)
+    expected_bin[by_variance] = np.arange(pool.size) * b // pool.size
+    np.testing.assert_array_equal(pairs["first_bin"], expected_bin)
+    # Samples come from their bin, distinct, 300 and 3,000 at most, the first a
+    # prefix of the second.
+    for first, second, bin_ in zip(_samples(pairs, "first"), _samples(pairs, "second"), range(b)):
+        size = (expected_bin == bin_).sum()
+        assert first.size == min(300, size) and second.size == min(3000, size)
+        assert (expected_bin[second] == bin_).all() and np.unique(second).size == second.size
+        np.testing.assert_array_equal(second[: first.size], first)
+    stratum = pairs["first_bin"][p1] * b + pairs["second_bin"][p2]
+    np.testing.assert_array_equal(pairs["stratum_pairs"], np.bincount(stratum, minlength=b * b))
+    assert (pairs["stratum_decoys"][pairs["stratum_pairs"] > 0] >= 1000).all()
+
+    low, high = direct_fdr_bounds(pairs["correlation"], p1, p2, z, z, chrom, chrom, pairs, False)
+    fdr = pairs["fdr"]
+    # Every rate lies between the bounds, and they are within 0.1% of each other.
+    assert ((low - 1e-12 <= fdr) & (fdr <= high + 1e-12)).all()
+    assert ((high - low) <= 1e-3 * high + 1e-12).all()
 
 
 def test_own_groups_give_archrs_pairs(ref):
@@ -176,7 +259,12 @@ def test_own_groups_give_archrs_pairs(ref):
     assert all(set(pair) & flat for pair in extra)
     assert (table["distance"] <= 100_000).all() and (table["distance"] >= 0).all()
     assert table["correlation"].between(-1, 1).all()
-    assert table["p_value"].between(0, 1).all() and (table["fdr"] >= table["p_value"] - 1e-15).all()
+    assert table["fdr"].between(0, 1).all()
+    assert params["decoy_bins"] >= 1 and params["decoys"] >= 1000
+    assert params["fdr"] == "decoys on other chromosomes matched on variability"
+    # One-sided: the more correlated pair never has the higher rate.
+    by_r = table.sort_values("correlation")
+    assert (np.diff(by_r["fdr"].to_numpy()) <= 1e-15).all()
 
 
 # --- calibration and power ----------------------------------------------------
@@ -226,16 +314,15 @@ def _synthetic(seed, modules=0, n_per_type=500, n_null=3000, per_module=5):
     return adata, embedding, [[names[i] for i in ids] for ids in module_peaks]
 
 
-def test_p_values_are_calibrated_when_only_cell_type_covaries():
+def test_nothing_passes_the_fdr_when_only_cell_type_covaries():
     adata, embedding, _ = _synthetic(0)
     snap.tl.co_accessibility(adata, use_rep=embedding, k=50, max_depth_correlation=None, seed=0)
     table = adata.uns["co_accessibility"]
     n, n_groups = len(table), adata.uns["co_accessibility_params"]["n_groups"]
     assert n > 20_000
-    sd = np.sqrt(0.05 * 0.95 / n)
-    assert abs((table["p_value"] < 0.05).mean() - 0.05) < 4 * sd
-    assert abs((table["p_value"] < 0.01).mean() - 0.01) < 4 * np.sqrt(0.01 * 0.99 / n)
+    # Every pair is a chance pair, and the decoys say so.
     assert (table["fdr"] < 0.05).sum() == 0
+    assert (table["fdr"] < 0.25).sum() == 0
     # ArchR's t-test (lines 875-877) calls most of these pairs significant.
     r = table["correlation"].to_numpy()
     t = r / np.sqrt(np.maximum(1 - r**2, 1e-17) / (n_groups - 2))
@@ -272,7 +359,7 @@ def test_backends_threads_and_chunks_give_the_same_table(ref, tmp_path, monkeypa
     adata = ref["adata"]
     expected = snap.tl.co_accessibility(adata, use_rep="X_lsi", k=20, seed=3, inplace=False)
     assert isinstance(expected, pl.DataFrame)
-    assert expected.columns == ["peak1", "peak2", "distance", "correlation", "p_value", "fdr"]
+    assert expected.columns == ["peak1", "peak2", "distance", "correlation", "fdr"]
     expected = _frame(expected)
 
     memory = adata.copy()
@@ -361,13 +448,13 @@ def test_a_missing_embedding_says_to_pass_it(ref):
         snap.tl.co_accessibility(ref["adata"], use_rep="X_spectral", inplace=False)
 
 
-def test_peaks_on_one_chromosome_have_no_p_values(ref, caplog):
+def test_peaks_on_one_chromosome_have_no_fdr(ref, caplog):
     adata = ref["adata"]
     chr5 = adata[:, [n.startswith("chr5:") for n in adata.var_names]].copy()
     with caplog.at_level(logging.WARNING):
         table = snap.tl.co_accessibility(chr5, use_rep="X_lsi", k=20, seed=0, inplace=False)
     assert table.height > 0
-    assert table["p_value"].is_null().all() and table["fdr"].is_null().all()
+    assert table["fdr"].is_null().all()
     assert "one chromosome" in caplog.text
 
 
@@ -461,7 +548,6 @@ def toy():
             "peak2": [peaks[b] for _, b, _, _ in rows],
             "distance": [0] * len(rows),
             "correlation": [r for _, _, r, _ in rows],
-            "p_value": [q / 2 for _, _, _, q in rows],
             "fdr": [q for _, _, _, q in rows],
         }
     )
@@ -479,7 +565,7 @@ def _as_sets(links, peaks):
 def test_links_follow_the_promoter_rule(toy):
     genes, peaks, table = toy
     links = coa._link(table, list(peaks.values()), genes, 0.5, None, 2000, 100)
-    assert links.columns == ["peak", "gene", "tss", "link", "via", "correlation", "p_value", "fdr", "distance"]
+    assert links.columns == ["peak", "gene", "tss", "link", "via", "correlation", "fdr", "distance"]
     assert _as_sets(links, peaks) == {
         # promoter peaks; P0 serves both genes of its bidirectional promoter
         ("P0", "G1", "promoter", "P0", None),

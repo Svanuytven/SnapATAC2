@@ -761,9 +761,10 @@ def _link_arcs(links, min_correlation, linked_to, chrom: str, start: int, end: i
     where they overlap, and the gene's name as the table writes it. All three are
     None without `links`, and the last two without `linked_to`.
 
-    A co-accessible pair runs between its peaks' centres, and a gene link from its
-    peak's centre to the gene's TSS, which is where ArchR draws its loops
-    (`getCoAccessibility` and `getPeak2GeneLinks`, `R/IntegrativeAnalysis.R`).
+    A co-accessible pair runs between its peaks' centres, and a gene link, through
+    a promoter peak or from expression, from its peak's centre to the gene's TSS,
+    which is where ArchR draws its loops (`getCoAccessibility` and
+    `getPeak2GeneLinks`, `R/IntegrativeAnalysis.R`).
     """
     import pandas as pd
     import polars as pl
@@ -772,7 +773,10 @@ def _link_arcs(links, min_correlation, linked_to, chrom: str, start: int, end: i
 
     if links is None:
         if linked_to is not None:
-            raise ValueError("linked_to needs links, the table of tl.link_peaks_to_genes.")
+            raise ValueError(
+                "linked_to needs links, the table of tl.link_peaks_to_genes or of "
+                "tl.peak_to_gene_links."
+            )
         return None, None, None
     if (
         isinstance(min_correlation, bool)
@@ -786,16 +790,16 @@ def _link_arcs(links, min_correlation, linked_to, chrom: str, start: int, end: i
         links = pl.from_pandas(links)
     if not isinstance(links, pl.DataFrame):
         raise TypeError(
-            "links must be the table of tl.co_accessibility or of tl.link_peaks_to_genes, "
-            f"not {type(links).__name__}."
+            "links must be the table of tl.co_accessibility, tl.link_peaks_to_genes or "
+            f"tl.peak_to_gene_links, not {type(links).__name__}."
         )
     columns = set(links.columns)
     gene_links = {"peak", "gene", "tss", "link", "correlation"} <= columns
     if not gene_links and not {"peak1", "peak2", "correlation"} <= columns:
         raise ValueError(
             "links must be the table of tl.co_accessibility, with peak1, peak2 and "
-            "correlation, or of tl.link_peaks_to_genes, with peak, gene, tss, link and "
-            "correlation."
+            "correlation, or of tl.link_peaks_to_genes or tl.peak_to_gene_links, with "
+            "peak, gene, tss, link and correlation."
         )
     # NaN compares above every number in polars, so it is made missing first.
     correlation = pl.col("correlation").cast(pl.Float64).fill_nan(None)
@@ -813,8 +817,8 @@ def _link_arcs(links, min_correlation, linked_to, chrom: str, start: int, end: i
     if not gene_links:
         if linked_to is not None:
             raise ValueError(
-                "linked_to needs gene links: pass the table of tl.link_peaks_to_genes as "
-                "links, not a co-accessibility table."
+                "linked_to needs gene links: pass the table of tl.link_peaks_to_genes or "
+                "tl.peak_to_gene_links as links, not a co-accessibility table."
             )
         kept = links.select(
             pl.col("peak1").cast(pl.String), pl.col("peak2").cast(pl.String),
@@ -839,13 +843,16 @@ def _link_arcs(links, min_correlation, linked_to, chrom: str, start: int, end: i
         if table.height == 0:
             raise ValueError(
                 f"links has no gene {linked_to!r}: tl.link_peaks_to_genes links a gene only "
-                "through a peak in its promoter."
+                "through a peak in its promoter, and tl.peak_to_gene_links only a gene of "
+                "the expression matrix with a TSS in the genome's annotation."
             )
         name = str(table["gene"][0])
-    co_accessible = (pl.col("link") == "co-accessible") & strong
+    # Every row but a promoter row links its peak to the gene by a correlation:
+    # "co-accessible" through a promoter peak, "expression" from matched RNA.
+    correlated = (pl.col("link") != "promoter") & strong
     on_chrom = _positions(table["peak"].unique()).filter(pl.col("chrom") == chrom)
     arcs = (
-        table.filter(co_accessible)
+        table.filter(correlated)
         .join(on_chrom.select("peak", pl.col("centre").alias("a")), on="peak")
         .rename({"tss": "b"})
         .filter(in_view("a") & in_view("b"))
@@ -853,7 +860,7 @@ def _link_arcs(links, min_correlation, linked_to, chrom: str, start: int, end: i
     linked = None
     if linked_to is not None:
         spans = (
-            table.filter((pl.col("link") == "promoter") | co_accessible)
+            table.filter((pl.col("link") == "promoter") | correlated)
             .join(on_chrom.select("peak", "start", "end"), on="peak")
             .sort("start")
         )
@@ -1123,9 +1130,9 @@ def browser_tracks(
     links
         Links to draw as arcs in a row at the bottom, in Signac's style: the
         table of :func:`~snapatac2.tl.co_accessibility`, each pair between its
-        peaks' centres, or of :func:`~snapatac2.tl.link_peaks_to_genes`, each
-        co-accessible peak from its centre to the gene's TSS. Promoter rows sit
-        on the TSS and are not drawn. A link is drawn when both of its ends are in
+        peaks' centres, or of :func:`~snapatac2.tl.link_peaks_to_genes` or
+        :func:`~snapatac2.tl.peak_to_gene_links`, each linked peak from its centre
+        to the gene's TSS. Promoter rows sit on the TSS and are not drawn. A link is drawn when both of its ends are in
         view and its correlation is at least `min_link_correlation`. Its colour
         gives its correlation, from red at -1 through grey at 0 to blue at 1, and
         the strongest link is drawn on top. None draws no links.
@@ -1134,8 +1141,10 @@ def browser_tracks(
         is ArchR's `corCutOff` in `getCoAccessibility`.
     linked_to
         A gene: draw only its links, from the table of
-        :func:`~snapatac2.tl.link_peaks_to_genes` given as `links`, and only the
-        motif hits centred in its linked peaks, its promoter peaks included.
+        :func:`~snapatac2.tl.link_peaks_to_genes` or
+        :func:`~snapatac2.tl.peak_to_gene_links` given as `links`, and only the
+        motif hits centred in its linked peaks, its promoter peaks included where
+        the table has them (:func:`~snapatac2.tl.peak_to_gene_links` has none).
         With enrichment results as `motifs`, a motif then needs a hit in a linked
         peak to be picked. The name matches whatever its case, as `gene` does.
     bin_size
@@ -1197,6 +1206,7 @@ def browser_tracks(
     snapatac2.ex.pseudobulk_coverage : Store the tracks this reads.
     snapatac2.metrics.tsse : Count the TSS insertions `normalize="tss"` needs.
     snapatac2.tl.link_peaks_to_genes : Link peaks to genes for `links` and `linked_to`.
+    snapatac2.tl.peak_to_gene_links : The same from matched expression.
     snapatac2.pl.coverage : A quicker plot of coverage alone.
 
     Examples
