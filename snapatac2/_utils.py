@@ -1,6 +1,7 @@
 import re
 import importlib.util
 import numpy as np
+import pandas as pd
 import logging
 
 from anndata import AnnData
@@ -213,10 +214,11 @@ def _group_labels(adata, groupby) -> np.ndarray:
         raise ValueError(
             f"groupby has {values.size} labels but adata has {adata.n_obs} cells."
         )
-    out = np.empty(values.size, dtype=object)
-    for i, v in enumerate(values):
-        missing = v is None or (isinstance(v, float) and np.isnan(v))
-        out[i] = None if missing else str(v)
+    # None, NaN, pandas' NA and NaT all mean no group: a nullable column
+    # holds pd.NA, which str() would turn into a group named "<NA>".
+    missing = pd.isna(values)
+    out = np.full(values.size, None, dtype=object)
+    out[~missing] = [str(v) for v in values[~missing]]
     return out
 
 
