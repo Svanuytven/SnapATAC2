@@ -73,6 +73,9 @@ Motif analysis
    tl.match_regions
    tl.region_enrichment
    tl.motif_enrichment
+   tl.background_peaks
+   tl.chromvar
+   tl.variable_motifs
 
 Network analysis (beta)
 ~~~~~~~~~~~~~~~~~~~~~~~

@@ -1,5 +1,6 @@
 mod annotation;
 mod call_peaks;
+mod chromvar;
 mod embedding;
 mod export;
 mod knn;
@@ -87,6 +88,10 @@ fn _snapatac2(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(network::link_region_to_gene, m)?)?;
     m.add_function(wrap_pyfunction!(marker::marker_test, m)?)?;
+    m.add_function(wrap_pyfunction!(chromvar::chromvar_bins, m)?)?;
+    m.add_function(wrap_pyfunction!(chromvar::chromvar_background, m)?)?;
+    m.add_function(wrap_pyfunction!(chromvar::archr_background, m)?)?;
+    m.add_class::<chromvar::ChromVarKernel>()?;
 
     m.add_function(wrap_pyfunction!(utils::aggregate_x, m)?)?;
     m.add_function(wrap_pyfunction!(utils::jaccard_similarity, m)?)?;

@@ -32,3 +32,7 @@ References
 .. [Miao24] Miao *et al.* (2024),
     *Uniform quantification of single-nucleusATAC-seq data with Paired-InsertionCounting (PIC) and a model-based insertionrate estimator*,
     `Nature Methods <https://doi.org/10.1038/s41592-023-02103-7>`__.
+
+.. [Schep17] Schep *et al.* (2017),
+    *chromVAR: inferring transcription-factor-associated accessibility from single-cell epigenomic data*,
+    `Nature Methods <https://doi.org/10.1038/nmeth.4401>`__.

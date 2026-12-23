@@ -1,3 +1,4 @@
+pub mod chromvar;
 pub mod embedding;
 pub mod export;
 pub mod feature_count;
