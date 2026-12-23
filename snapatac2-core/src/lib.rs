@@ -8,6 +8,7 @@ pub mod motif_match;
 pub mod network;
 pub mod preprocessing;
 pub mod utils;
+pub mod coaccessibility;
 
 pub use feature_count::SnapData;
 pub use preprocessing::QualityControl;

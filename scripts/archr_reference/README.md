@@ -19,6 +19,8 @@ is involved. 127 cells pass QC (B 45, M 33, T 49).
 | `03_check_reference.py` | Recomputes what it can from the fragment file and the export, without R |
 | `04_motif_matching.R` | After `02`: the peaks' sequences, and motifmatchr's matches with the background subtracted as in motifmatchr 1.36.1, for `tl.match_motifs`; about 3 min |
 | `run_archr_reference.sh` | Slurm job that runs 01, 02 and 03 |
+| `06_coaccessibility.R` | After `02`: an LSI of the peak matrix by ArchR's own `.computeLSI`, ArchR's seed cells, nearest cells and kept groups, and `addCoAccessibility`'s pairs, for `tl.co_accessibility`; seconds |
+| `07_peak_to_gene.R` | After `02`: a synthetic expression matrix for PBSmall's cells, added with `addGeneExpressionMatrix`, and `addPeak2GeneLinks`' pairs, correlations and variance quantiles from the same groups as `06`, for `tl.peak_to_gene_links`; under a minute |
 
 ## Requirements
 
@@ -108,6 +110,7 @@ Conventions:
 | | `deviations`, `z`, `variability` | ArchR's chromVAR output |
 | | `chromvar_package_deviations`, `chromvar_package_z` | The chromVAR package on the same inputs |
 | `tracks/` | `regions`, `bins`, `archr_plot_values` | Track regions; per group and 100 bp tile the counts behind ArchR's track; ArchR's plotted values |
+| `coaccessibility/` | `lsi`, `groups`, `pairs` | From `06`: the embedding with each cell's nFrags; ArchR's 500 seed cells with their 20 nearest cells and whether it kept the group; ArchR's pairs, once each, with its correlation, t statistic, p-value and FDR |
 
 `tile` in `tracks/bins.tsv` is ArchR's tile start, computed from 1-based positions: tile `t`
 holds 1-based positions `t` to `t + 99`, that is 0-based `[t - 1, t + 99)`.

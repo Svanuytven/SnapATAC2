@@ -6,6 +6,7 @@ build
 *.gz
 !/tests/data/deseq2_reference/*.gz
 !/tests/data/archr_reference/motifs/*.gz
+!/tests/data/archr_reference/peak_to_gene/*.gz
 !/snapatac2/data/motifs/*.gz
 *.so
 
