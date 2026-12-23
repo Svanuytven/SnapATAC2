@@ -601,8 +601,16 @@ def _motif_table(motif_hits):
         var = motif_hits.var
         if not isinstance(var, pd.DataFrame):
             var = var[:].to_pandas().set_index(pd.Index(list(motif_hits.var_names)))
-        return Path(str(info["positions_file"])), var, float(info["pvalue"])
+        path = Path(str(info["positions_file"]))
+        if not path.exists():
+            raise FileNotFoundError(
+                f"The positions file of motif_hits, {path}, is missing: pass its new path as "
+                "motif_hits, or run tl.match_motifs again."
+            )
+        return path, var, float(info["pvalue"])
     if isinstance(motif_hits, (str, Path)):
+        if not Path(motif_hits).exists():
+            raise FileNotFoundError(f"motif_hits names no file: {motif_hits}")
         return Path(motif_hits), None, None
     if isinstance(motif_hits, pd.DataFrame):
         return pl.from_pandas(motif_hits), None, None

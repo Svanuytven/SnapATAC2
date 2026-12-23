@@ -108,7 +108,11 @@ def region_enrichment(
             "annotations must be the in-memory AnnData of tl.match_motifs or "
             "tl.match_regions"
         )
-    x = sp.csr_matrix(annotations.X).astype(np.int64)
+    # Column sums of a boolean matrix count its True values, so the matches need no
+    # copy as integers, which would take 8 bytes for each.
+    x = sp.csr_matrix(annotations.X)
+    if x.dtype != bool:
+        x = x.astype(np.int64)
     n_peaks = x.shape[0]
     row_of = {name: i for i, name in enumerate(annotations.obs_names)}
     var = annotations.var
