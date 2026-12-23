@@ -466,9 +466,11 @@ def _text_width(text: str, size: float, italic: bool = False) -> float:
 def _gene_rows(table, chrom, start, end, axes_width_in: float, fontsize: float, italic: bool):
     """The genes in view and their rows, packed so neither bodies nor labels collide.
 
-    Returns (name, left, right, strand, row) for each gene, clipped to the view,
-    and the number of rows. Signac stacks only genes within 1 kb of each other
-    (`record_overlapping`), so neighbouring labels can still overlap there.
+    Returns (name, left, right, strand, row, label centre) for each gene, clipped
+    to the view, and the number of rows. Signac stacks only genes within 1 kb of
+    each other (`record_overlapping`), so neighbouring labels can still overlap
+    there. A label that would run off an end of the view is moved in, where
+    ggplot2 would cut it at the panel's edge.
     """
     if table is None:
         return [], 0
@@ -483,13 +485,14 @@ def _gene_rows(table, chrom, start, end, axes_width_in: float, fontsize: float, 
     names = [str(table["gene_name"][int(i)]) for i in here]
     left = np.maximum(g_start[here], start)
     right = np.minimum(g_end[here], end)
-    centre = (left + right) / 2
     half = np.array([_text_width(n, fontsize, italic) for n in names]) * bp_per_pt / 2
+    centre = np.where(2 * half >= width, (start + end) / 2,
+                      np.clip((left + right) / 2, start + half, end - half))
     rows = _pack_rows(
         np.minimum(left, centre - half), np.maximum(right, centre + half), gap=0.01 * width
     )
     strands = np.asarray(table["strand"], dtype=object)[here]
-    return list(zip(names, left, right, strands, rows)), int(rows.max()) + 1
+    return list(zip(names, left, right, strands, rows, centre)), int(rows.max()) + 1
 
 
 def _exons_in_view(exon_table, chrom, start, end):
@@ -745,6 +748,8 @@ def browser_tracks(
     seed: int = 0,
     palette: dict | Sequence | None = None,
     height_ratios: Sequence[float] | None = None,
+    font_size: float = 11.0,
+    figsize: tuple[float, float | None] = (7.0, None),
     style: Literal["signac", "archr"] = "signac",
     out_file: Path | str | None = None,
 ):
@@ -917,12 +922,27 @@ def browser_tracks(
         peak and motif heights are per row, and a fourth value may be left out.
         None is Signac's 10, 3 and 1, and 1 per motif row. The coverage panel
         grows past 10 groups and the gene panel past two rows of genes, so
-        neither gets crowded.
+        neither gets crowded, and no panel gets less room than its title and
+        rows need.
+    font_size
+        Base font size in points, ggplot2's `base_size`, which Signac's figures
+        use at 11: axis titles take it, axis and strip text 80% of it and gene
+        labels 65%. Lines, ticks, margins, motif triangles and, with the default
+        height, the panels grow with it, so the figure keeps its proportions and
+        only its text and lines grow against its width.
+    figsize
+        Width and height in inches. A height of None follows the panels and
+        `font_size`; a height too small for the panels at `font_size` is refused
+        with the least height that fits. Set both to the size the figure will be
+        shown at, with a font size that reads there, rather than enlarging a
+        saved image: for a journal column ``font_size=7, figsize=(3.5, None)``,
+        for a slide ``font_size=18, figsize=(12, 6.5)``.
     style
         ``"signac"`` or ``"archr"``: how the coverage is summed, as described
         above.
     out_file
-        Save the figure here. A PDF or SVG keeps its text editable.
+        Save the figure here, at its size. A PDF or SVG keeps its text editable;
+        PNG, JPEG and TIFF are written at 300 dpi.
 
     Returns
     -------
@@ -977,6 +997,14 @@ def browser_tracks(
         heights = (*heights, _HEIGHTS[3])
     if len(heights) != 4:
         raise ValueError(f"height_ratios takes 3 or 4 values, not {len(heights)}.")
+    if not np.isfinite(font_size) or font_size <= 0:
+        raise ValueError(f"font_size must be a positive number of points, not {font_size}.")
+    if len(figsize) != 2 or not (np.isfinite(figsize[0]) and figsize[0] > 0) or (
+        figsize[1] is not None and not (np.isfinite(figsize[1]) and figsize[1] > 0)
+    ):
+        raise ValueError(
+            f"figsize must be a positive width and a positive height or None, in inches, not {figsize}."
+        )
     motif_rows, motif_note = _motif_rows(motif_hits, motifs, n_motifs, chrom, start, end, show)
 
     counting = dict(tracks=tracks, normalize=normalize, max_cells=max_cells, seed=seed)
@@ -998,25 +1026,79 @@ def browser_tracks(
         heights=heights,
         highlights=_highlights(highlight, chrom, start, end),
         motif_rows=motif_rows, motif_note=motif_note,
+        font_size=float(font_size), figsize=(float(figsize[0]), figsize[1]),
     )
 
     if out_file is not None:
         with matplotlib.rc_context({"pdf.fonttype": 42, "ps.fonttype": 42,
                                     "svg.fonttype": "none"}):
-            fig.savefig(out_file, bbox_inches="tight")
+            # At the figure's size, which the layout keeps everything inside, so
+            # `figsize` is the size on the page. Vector formats ignore the
+            # resolution; 300 dpi is the usual floor for print.
+            fig.savefig(out_file, dpi=300)
     return fig
 
 
+def _x_axis(start: int, end: int, panel_pt: float, label_size: float) -> tuple[np.ndarray, int]:
+    """The ticks in view of an x axis `panel_pt` long, and the decimals of their
+    labels in Mb.
+
+    As many ticks as Matplotlib's default locator allows, one per three label
+    heights up to 9 (`XAxis.get_tick_space`), fewer where their labels would come
+    within a label height of each other. Steps are 1, 2 or 5 times a power of
+    ten, so a label needs no more decimals than its step: 5 kb steps read
+    118.170, 118.175 where base pairs read 118,170,000, 118,175,000.
+    """
+    from matplotlib.ticker import MaxNLocator
+
+    most = int(np.clip(np.floor(panel_pt / (3 * label_size)), 1, 9))
+    for nbins in range(most, 0, -1):
+        ticks = MaxNLocator(nbins=nbins, steps=[1, 2, 5, 10]).tick_values(start, end)
+        ticks = ticks[(ticks >= start) & (ticks <= end)]
+        decimals = _mb_decimals(ticks)
+        if len(ticks) < 2:
+            break
+        widest = max(_text_width(f"{t / 1e6:.{decimals}f}", label_size) for t in ticks)
+        if np.diff(ticks).min() / (end - start) * panel_pt >= widest + label_size:
+            break
+    return ticks, decimals
+
+
+def _mb_decimals(ticks: np.ndarray) -> int:
+    """The fewest decimals that write every tick, in Mb, exactly."""
+    for decimals in range(7):
+        if all(abs(round(t / 1e6, decimals) * 1e6 - t) < 0.5 for t in ticks):
+            return decimals
+    return 6
+
+
+def _panel_heights(free: float, weights: Sequence[float], minimum: Sequence[float]) -> list[float]:
+    """`free` points shared among panels in proportion to `weights`, none below its
+    `minimum`: a panel held at its minimum leaves the rest to the others."""
+    held = [False] * len(weights)
+    while True:
+        rest = free - sum(m for m, h in zip(minimum, held) if h)
+        share = sum(w for w, h in zip(weights, held) if not h)
+        out = [m if h else rest * w / share for w, m, h in zip(weights, minimum, held)]
+        short = [i for i, (o, m) in enumerate(zip(out, minimum)) if not held[i] and o < m]
+        if not short or all(held):
+            return out
+        for i in short:
+            held[i] = True
+
+
 def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
-          gene_table, exon_table, unit, heights, highlights, motif_rows=(), motif_note=None):
+          gene_table, exon_table, unit, heights, highlights, motif_rows=(), motif_note=None,
+          font_size=11.0, figsize=(7.0, None)):
     """Signac's figure: `CoverageTrack`, `AnnotationPlot` and `PeakPlot` stacked
     by `CombineTracks`, in the `theme_classic` of ggplot2 they are drawn with.
 
     Filled coverage in facets that touch, each group named in a strip between
     the axis line and its panel; genes above peaks; gene bodies with an open
     arrowhead every 1/50 of the view; exons as thick bars. Sizes are ggplot2's
-    at its base size of 11 pt, and positions are laid out in points as its
-    panels are, so the figure keeps them at any height.
+    at a base size of `font_size`, 11 pt as in Signac's figures unless given,
+    and positions are laid out in points as its panels are, so the figure keeps
+    them at any height.
 
     With `tiles`, `x` holds tile edges and each value is drawn flat across its
     tile, as ArchR's bars; otherwise `x` holds the thinned points of a window
@@ -1032,23 +1114,41 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
 
     # theme_classic(base_size = 11): titles 11 pt, axis and strip text 8.8 pt,
     # lines 0.5 mm, ticks 2.75 pt, margins 5.5 pt. Text colours are ink,
-    # grey10 for strips and grey30 for axis text.
-    title_size, small_size, gene_size = 11.0, 8.8, 2.5 * _GG_PT
-    axis_lw, tick_len, margin = 0.5 * _GG_LINE, 2.75, 5.5
+    # grey10 for strips and grey30 for axis text. ggplot2 derives all of these
+    # from the base size, and so does `font_size` here, gene labels included.
+    k_size = font_size / 11.0
+    title_size, small_size, gene_size = 11.0 * k_size, 8.8 * k_size, 2.5 * _GG_PT * k_size
+    axis_lw, tick_len, margin = 0.5 * _GG_LINE * k_size, 2.75 * k_size, 5.5 * k_size
+    gg_line = _GG_LINE * k_size  # ggplot2's line width 1
     grey10, grey30 = "#1A1A1A", "#4D4D4D"
 
     y0, y1 = ylim
-    width_in = 7.0
+    width_in = figsize[0]
     width_pt = width_in * 72
     # Left to right: the margin, the axis titles (two lines for the coverage),
     # their 2.75 pt margin, the ticks, the axis line, the strip, the panel.
     title_pt = 2 * title_size
-    axis_pt = margin + title_pt + 2.75 + tick_len
+    axis_pt = margin + title_pt + 2.75 * k_size + tick_len
     names = list(show) + ([p[0] for p in peak_sets] if len(peak_sets) > 1 else [])
     names += [r[0] for r in motif_rows]
-    strip_pt = 2 * 4.4 + max(_text_width(g, small_size) for g in names)
+    strip_pt = 2 * 4.4 * k_size + max(_text_width(g, small_size) for g in names)
     left_pt = axis_pt + strip_pt
     panel_pt = width_pt - left_pt - 3 * margin
+    # A tick label centred near the panel's right end can reach past the figure,
+    # where saving at the figure's size would cut it: keep every label a margin
+    # inside, narrowing the panel, which may thin the ticks in turn.
+    x_ticks = None
+    while x_ticks is None or not np.array_equal(x_ticks, _x_axis(start, end, panel_pt, small_size)[0]):
+        x_ticks, decimals = _x_axis(start, end, panel_pt, small_size)
+        for t in x_ticks[x_ticks > start]:
+            label = _text_width(f"{t / 1e6:.{decimals}f}", small_size)
+            room = width_pt - margin - left_pt - label / 2
+            panel_pt = min(panel_pt, room * (end - start) / (t - start))
+    if panel_pt < 72:
+        raise ValueError(
+            f"A figure {width_in} in wide leaves {panel_pt / 72:.2f} in for the tracks at "
+            f"font_size={font_size:g}: widen figsize or lower font_size."
+        )
     gene_rows, n_gene_rows = _gene_rows(
         gene_table, chrom, start, end, panel_pt / 72, fontsize=gene_size, italic=False
     )
@@ -1058,24 +1158,52 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
     # The groups share the coverage panel, so past 10 of them each would
     # get less than about 25 pt, and the strips would run into each other.
     # The panel grows instead.
+    cov_title = f"{unit}\n(range {_signif(y0)} - {_signif(y1)})"
+    # Each panel's weight, and the least height it needs: room for its rows of
+    # labels, and for its side title, which may reach half a margin into the
+    # gap on either side, so two titles in a column stay a margin apart.
+    row_pt = 1.25 * small_size
+
+    def least(title, rows):
+        long = max(_text_width(line, title_size) for line in title.split("\n"))
+        return max(long - margin, rows)
+
     blocks = [heights[0] * max(1.0, len(show) / 10)]
+    minimum = [least(cov_title, len(show) * row_pt)]
     if gene_rows:
         # Signac keeps the gene panel at 3 whatever the rows, which crowds a
         # label onto the exons of its gene by the third row. Past two rows the
         # panel grows to keep about 40 pt between rows.
         blocks.append(heights[1] * max(1.0, (n_gene_rows - 0.5) / 1.6))
+        minimum.append(least("Genes", n_gene_rows * 2 * gene_size))
     if peak_sets:
         blocks.append(heights[2] * len(peak_sets))
+        minimum.append(least("Peaks", len(peak_sets) * row_pt if len(peak_sets) > 1 else 0))
     if motif_rows:
         blocks.append(heights[3] * len(motif_rows))
-    height_in = max(3.0, 0.35 * sum(blocks) + 0.8)
+        minimum.append(least("Motifs", len(motif_rows) * row_pt))
+    if figsize[1] is None:
+        height_in = k_size * max(3.0, 0.35 * sum(blocks) + 0.8)
+    else:
+        height_in = figsize[1]
+    below_pt = (tick_len + 2.2 * k_size + 1.2 * small_size + 2.75 * k_size
+                + 1.2 * title_size + margin)
+    gaps_pt = margin + below_pt + 2 * margin * (len(blocks) - 1)
+    free_pt = height_in * 72 - gaps_pt
+    if free_pt < sum(minimum):
+        if figsize[1] is not None:
+            raise ValueError(
+                f"A figure {height_in} in high leaves too little room for its panels at "
+                f"font_size={font_size:g}; it needs {(sum(minimum) + gaps_pt) / 72:.2f} in. "
+                "Raise the height in figsize, lower font_size, or leave the height None."
+            )
+        free_pt = sum(minimum)
+        height_in = (free_pt + gaps_pt) / 72
     height_pt = height_in * 72
-    below_pt = tick_len + 2.2 + 1.2 * small_size + 2.75 + 1.2 * title_size + margin
-    free_pt = height_pt - margin - below_pt - 2 * margin * (len(blocks) - 1)
     spans, top = [], margin
-    for b in blocks:
-        spans.append((top, free_pt * b / sum(blocks)))
-        top += spans[-1][1] + 2 * margin
+    for h in _panel_heights(free_pt, blocks, minimum):
+        spans.append((top, h))
+        top += h + 2 * margin
     fig = Figure(figsize=(width_in, height_in))
 
     def add_axes(top, h):
@@ -1121,7 +1249,7 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
             xs = np.concatenate([[start], x, [end]])
             ys = np.concatenate([[row[0]], row, [row[-1]]])
         ax.fill_between(xs, ys, 0, color=colours[g], linewidth=0)
-        ax.axhline(0, color="black", linewidth=0.1 * _GG_LINE)  # geom_hline(size = 0.1)
+        ax.axhline(0, color="black", linewidth=0.1 * gg_line)  # geom_hline(size = 0.1)
         ax.set_ylim(y0 - pad, y1 + pad)
         ax.set_yticks(breaks)
         ax.tick_params(axis="y", left=True, length=tick_len, width=axis_lw)
@@ -1129,7 +1257,7 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
         # Signac shades the coverage only (`CoverageTrack`'s `geom_rect`).
         for a, b in highlights:
             ax.axvspan(a, b, color=_SHADE, alpha=0.2, linewidth=0)
-    side_title(f"{unit}\n(range {_signif(y0)} - {_signif(y1)})", spans[0][0], spans[0][1])
+    side_title(cov_title, spans[0][0], spans[0][1])
 
     k, block = len(show), 1
     if gene_rows:
@@ -1145,11 +1273,11 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
         # An open arrowhead every 1/50 of the view (Signac's `split_body`) and
         # one at the end of each gene body, its arms 0.04 inch at 45 degrees.
         tick = (end - start) / 50
-        arm = 0.04 * np.cos(np.radians(45))
+        arm = 0.04 * k_size * np.cos(np.radians(45))
         dx = arm * (end - start) / (panel_pt / 72)
         dy = arm * 1.1 * (hi - lo) / (h / 72)
         bodies, exons, heads, body_colours, exon_colours, head_colours = [], [], [], [], [], []
-        for name, gl, gr, strand, row in gene_rows:
+        for name, gl, gr, strand, row, mid in gene_rows:
             colour = _MINUS if strand == "-" else _PLUS
             y = row + 1
             bodies.append([(gl, y), (gr, y)])
@@ -1170,12 +1298,12 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
                 heads += [[(at - dx, y - dy), (at, y), (at - dx, y + dy)]
                           for at in [min(t + 1, gr) for t in ticks] + [gr]]
             head_colours += [colour] * (len(ticks) + 1)
-            ax.text((gl + gr) / 2, y + 0.2, name, ha="center", va="center", fontsize=gene_size)
-        ax.add_collection(LineCollection(exons, colors=exon_colours, linewidths=3 * _GG_LINE,
+            ax.text(mid, y + 0.2, name, ha="center", va="center", fontsize=gene_size)
+        ax.add_collection(LineCollection(exons, colors=exon_colours, linewidths=3 * gg_line,
                                          capstyle="butt"))
         ax.add_collection(LineCollection(bodies, colors=body_colours,
-                                         linewidths=0.5 * _GG_LINE, capstyle="butt"))
-        ax.add_collection(LineCollection(heads, colors=head_colours, linewidths=0.5 * _GG_LINE,
+                                         linewidths=0.5 * gg_line, capstyle="butt"))
+        ax.add_collection(LineCollection(heads, colors=head_colours, linewidths=0.5 * gg_line,
                                          capstyle="butt", joinstyle="round"))
 
     if peak_sets:
@@ -1192,7 +1320,7 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
             colour = colours.get(name, _PEAK) if n > 1 else _PEAK
             ax.add_collection(LineCollection(
                 [[(a, y), (b, y)] for a, b in zip(np.maximum(s, start), np.minimum(e, end))],
-                colors=colour, linewidths=2 * _GG_LINE, capstyle="butt"))
+                colors=colour, linewidths=2 * gg_line, capstyle="butt"))
             if n > 1:
                 strip(ax, name, y=y, coords="data")
 
@@ -1214,7 +1342,7 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
                                s=side ** 2, c=fill[strand], linewidths=0)
             strip(ax, name, y=y, coords="data")
         if motif_note:
-            ax.annotate(motif_note, xy=(1, 1), xycoords="axes fraction", xytext=(0, 1),
+            ax.annotate(motif_note, xy=(1, 1), xycoords="axes fraction", xytext=(0, k_size),
                         textcoords="offset points", ha="right", va="bottom",
                         fontsize=0.8 * small_size, color=grey30)
 
@@ -1223,7 +1351,9 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
     last.spines["bottom"].set_visible(True)
     last.spines["bottom"].set_linewidth(axis_lw)
     last.tick_params(axis="x", bottom=True, labelbottom=True, length=tick_len, width=axis_lw,
-                     labelsize=small_size, labelcolor=grey30, pad=2.2)
-    last.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
-    last.set_xlabel(f"{chrom} position (bp)", fontsize=title_size, labelpad=2.75)
+                     labelsize=small_size, labelcolor=grey30, pad=2.2 * k_size)
+    last.xaxis.set_major_locator(matplotlib.ticker.FixedLocator(x_ticks))
+    last.xaxis.set_major_formatter(
+        matplotlib.ticker.FuncFormatter(lambda v, _: f"{v / 1e6:.{decimals}f}"))
+    last.set_xlabel(f"{chrom} position (Mb)", fontsize=title_size, labelpad=2.75 * k_size)
     return fig

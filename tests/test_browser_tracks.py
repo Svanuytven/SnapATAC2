@@ -687,7 +687,7 @@ def test_signac_style_draws_what_window_values_computed(tmp_path, kind):
     for upper, lower in zip(coverage, coverage[1:]):
         assert upper.get_position().y0 == pytest.approx(lower.get_position().y1)
     assert [[t.get_text() for t in ax.texts] for ax in coverage] == [["A"], ["B"], ["C"]]
-    assert axes[-1].get_xlabel() == "chr1 position (bp)"
+    assert axes[-1].get_xlabel() == "chr1 position (Mb)"
 
     labels = _group_labels(adata, "grp")
     x, values = _window_values(adata, "chr1", 1000, 4000, labels, ["A", "B", "C"], window=100)
@@ -817,7 +817,7 @@ def test_both_styles_draw_the_same_genes_peaks_and_axes(tmp_path):
     # The titles differ only in the range, which each style's sums set.
     first_lines = [[t.get_text().split("\n")[0] for t in f.texts] for f in figs]
     assert first_lines[0] == first_lines[1] == ["Insertions per million", "Genes", "Peaks"]
-    assert signac.axes[-1].get_xlabel() == archr.axes[-1].get_xlabel() == "chr1 position (bp)"
+    assert signac.axes[-1].get_xlabel() == archr.axes[-1].get_xlabel() == "chr1 position (Mb)"
     assert list(signac.axes[-1].get_xticks()) == list(archr.axes[-1].get_xticks())
 
 
