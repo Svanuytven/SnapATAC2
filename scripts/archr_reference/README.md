@@ -18,6 +18,7 @@ is involved. 127 cells pass QC (B 45, M 33, T 49).
 | `02_archr_reference.R` | The ArchR run on PBSmall and the export; about 3 min, 1 core, under 8 GB |
 | `03_check_reference.py` | Recomputes what it can from the fragment file and the export, without R |
 | `04_motif_matching.R` | After `02`: the peaks' sequences, and motifmatchr's matches with the background subtracted as in motifmatchr 1.36.1, for `tl.match_motifs`; about 3 min |
+| `05_chromvar.R` | After `02`: chromVAR's bins and sampler draws, ArchR's own background method and chromVAR's variability, for `tl.background_peaks`, `tl.chromvar` and `tl.variable_motifs`; seconds |
 | `run_archr_reference.sh` | Slurm job that runs 01, 02 and 03 |
 
 ## Requirements
@@ -107,6 +108,8 @@ Conventions:
 | `chromvar/` | `background_peaks`, `peak_bias` | 50 background peaks per peak; the insertions and GC they were matched on |
 | | `deviations`, `z`, `variability` | ArchR's chromVAR output |
 | | `chromvar_package_deviations`, `chromvar_package_z` | The chromVAR package on the same inputs |
+| | `bins`, `grid`, `sampler_draws` | From `05`: chromVAR's whitened coordinates and bin of each peak, its grid, and 20,000 draws of its sampler for five peaks, counted per drawn peak |
+| | `archr_method_neighbours`, `chromvar_package_variability` | From `05`: ArchR's `.ArchRBdgPeaks` on the same input, each row sorted; chromVAR's `computeVariability` without its bootstrap |
 | `tracks/` | `regions`, `bins`, `archr_plot_values` | Track regions; per group and 100 bp tile the counts behind ArchR's track; ArchR's plotted values |
 
 `tile` in `tracks/bins.tsv` is ArchR's tile start, computed from 1-based positions: tile `t`

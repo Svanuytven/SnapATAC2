@@ -31,6 +31,7 @@ num = "0.4"
 noodles = { version = "0.104", features = ["core", "fasta", "fastq", "bam", "sam", "gff", "gtf"] }
 sprs = "0.11"
 polars = { version = "0.55", features = ["ndarray", "dtype-categorical", "parquet"] }
+rand_chacha = "0.9"
 rayon = "1.11"
 regex = "1.11"
 statrs = "0.18"
