@@ -331,6 +331,28 @@ def test_a_motif_without_hits_stays_and_backgrounds(tmp_path):
     assert np.allclose(given.uns["motif_matching"]["background"], [1 / 3, 1 / 6, 1 / 6, 1 / 3])
 
 
+def test_n_jobs_below_one_uses_every_thread(tmp_path):
+    """SnapATAC2's `n_jobs=-1` for every thread; it once raised OverflowError."""
+    fasta = _write_fasta(tmp_path / "g.fa", {"c": "ACGT" * 50 + "GATTACA" * 3})
+    motifs = [_sharp("gattaca", "GATTACA"), _sharp("acgtacg", "ACGTACG")]
+    one = snap.tl.match_motifs(["c:0-221"], motifs, fasta, n_jobs=1)
+    assert one.var["n_peaks"].tolist() == [1, 1]
+    for n in (0, -1):
+        every = snap.tl.match_motifs(["c:0-221"], motifs, fasta, n_jobs=n)
+        assert (every.X != one.X).nnz == 0
+
+
+def test_the_positions_file_is_recorded_absolute(tmp_path, monkeypatch):
+    """So that the browser finds it from another working directory."""
+    fasta = _write_fasta(tmp_path / "g.fa", {"c": "ACGT" * 50})
+    monkeypatch.chdir(tmp_path)
+    hits = snap.tl.match_motifs(["c:0-200"], [_sharp("acgtacg", "ACGTACG")], fasta,
+                                positions_file="p.parquet")
+    recorded = hits.uns["motif_matching"]["positions_file"]
+    assert recorded == str((tmp_path / "p.parquet").resolve())
+    assert Path(recorded).exists()
+
+
 def test_bad_input_is_refused(tmp_path):
     fasta = _write_fasta(tmp_path / "g.fa", {"c": "ACGT" * 50})
     motif = _sharp("m", "GATTACA")

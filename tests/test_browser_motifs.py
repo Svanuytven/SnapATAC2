@@ -302,6 +302,29 @@ def test_motif_arguments_are_checked(tmp_path):
         snap.pl.browser_tracks(adata, REGION, groupby="grp", motif_hits=no_file, motifs=["x"])
 
 
+def test_the_positions_file_is_found_from_another_folder(tmp_path, monkeypatch):
+    """tl.match_motifs records the file's absolute path; a missing file says what to do."""
+    pytest.importorskip("matplotlib")
+    adata = _data(tmp_path)
+    fasta = tmp_path / "genome.fa"
+    fasta.write_text("".join(f">{c}\n{'ACGT' * (n // 4)}\n" for c, n in CHROM_SIZES.items()))
+    (tmp_path / "work").mkdir()
+    (tmp_path / "other").mkdir()
+    monkeypatch.chdir(tmp_path / "work")
+    hits = snap.tl.match_motifs(["chr1:1000-1100"], [_sharp("x", "ACGTAC")], fasta,
+                                positions_file="p.parquet")
+    monkeypatch.chdir(tmp_path / "other")
+    fig = snap.pl.browser_tracks(adata, REGION, groupby="grp", motif_hits=hits, motifs=["x"])
+    assert _row_names(_motif_axis(fig)) == ["x"]
+    assert len(_triangles(_motif_axis(fig))) > 0
+    Path(hits.uns["motif_matching"]["positions_file"]).unlink()
+    with pytest.raises(FileNotFoundError, match="is missing"):
+        snap.pl.browser_tracks(adata, REGION, groupby="grp", motif_hits=hits, motifs=["x"])
+    with pytest.raises(FileNotFoundError, match="names no file"):
+        snap.pl.browser_tracks(adata, REGION, groupby="grp", motif_hits=tmp_path / "none.parquet",
+                               motifs=["x"])
+
+
 def test_short_float_writes_exponents_as_people_do():
     values = (5e-5, 1e-4, 1.5e-10, 0.05, 2e5, 0.001)
     assert [_short_float(x) for x in values] == ["5e-5", "1e-4", "1.5e-10", "0.05", "2e5", "0.001"]
