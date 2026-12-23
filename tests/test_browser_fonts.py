@@ -7,7 +7,7 @@ import polars as pl
 import pytest
 
 import snapatac2 as snap
-from snapatac2.plotting._browser import _panel_heights
+from snapatac2.plotting._browser import _mb_decimals, _panel_heights
 
 CHROM_SIZES = {"chr1": 10_000, "chr2": 10_000}
 REGION = "chr1:1000-4000"
@@ -95,7 +95,7 @@ def test_the_default_is_theme_classic_at_11_pt(adata):
         assert a.get_position().bounds == pytest.approx(b.get_position().bounds)
     sizes = dict(_texts(fig))
     assert sizes["Genes"] == sizes["Peaks"] == sizes["Motifs"] == pytest.approx(11)
-    assert sizes["chr1 position (bp)"] == pytest.approx(11)
+    assert sizes["chr1 position (Mb)"] == pytest.approx(11)
     assert sizes["A"] == sizes["m1"] == sizes["tick"] == pytest.approx(8.8)
     assert sizes["FWD"] == pytest.approx(2.5 * 72.27 / 25.4)
 
@@ -269,3 +269,37 @@ def test_nothing_is_drawn_outside_the_figure(far, font_size, figsize):
     ticks = fig.axes[-1].get_xticks()
     assert len(ticks) >= 2 and np.all(np.diff(ticks) > 0)
     assert 118_167_000 <= ticks[0] and ticks[-1] <= 118_170_000
+
+
+@pytest.mark.parametrize("font_size, figsize", [(11, (7, None)), (7, (3.5, None)),
+                                                (18, (12, 6.5)), (22, (7, None))])
+def test_tick_labels_are_in_mb_and_never_overlap(far, font_size, figsize):
+    """A 20 kb window 118 Mb in: labels such as 118.170, all with the decimals
+    their step needs, at least half a label height apart in any size."""
+    pytest.importorskip("matplotlib")
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    fig = snap.pl.browser_tracks(far, "chr1:118165000-118185000", groupby="grp", peaks=None,
+                                 font_size=font_size, figsize=figsize)
+    canvas = FigureCanvasAgg(fig)
+    canvas.draw()
+    renderer = canvas.get_renderer()
+    last = fig.axes[-1]
+    assert last.get_xlabel() == "chr1 position (Mb)"
+    labels = [t for t in last.get_xticklabels() if t.get_text()]
+    texts = [t.get_text() for t in labels]
+    assert len(texts) >= 2
+    assert len({len(t.split(".")[1]) if "." in t else 0 for t in texts}) == 1
+    np.testing.assert_allclose([float(t) * 1e6 for t in texts], last.get_xticks(), atol=0.5)
+    boxes = sorted((b.x0, b.x1) for b in (t.get_window_extent(renderer) for t in labels))
+    gap = 0.5 * 0.8 * font_size * renderer.dpi / 72
+    for (_, right), (left, _) in zip(boxes, boxes[1:]):
+        assert left - right >= gap, texts
+
+
+def test_mb_decimals_write_each_tick_exactly():
+    assert _mb_decimals(np.array([118_170_000, 118_175_000])) == 3
+    assert _mb_decimals(np.array([118_170_000, 118_180_000])) == 2
+    assert _mb_decimals(np.array([118_000_000, 120_000_000])) == 0
+    assert _mb_decimals(np.array([1_000, 1_500])) == 4
+    assert _mb_decimals(np.array([118_175_050])) == 5

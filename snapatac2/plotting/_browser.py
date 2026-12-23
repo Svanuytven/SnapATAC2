@@ -1039,16 +1039,37 @@ def browser_tracks(
     return fig
 
 
-def _x_ticks(start: int, end: int, panel_pt: float, label_size: float) -> np.ndarray:
-    """The ticks in view that Matplotlib's default locator puts on an x axis
-    `panel_pt` long with labels of `label_size` points."""
+def _x_axis(start: int, end: int, panel_pt: float, label_size: float) -> tuple[np.ndarray, int]:
+    """The ticks in view of an x axis `panel_pt` long, and the decimals of their
+    labels in Mb.
+
+    As many ticks as Matplotlib's default locator allows, one per three label
+    heights up to 9 (`XAxis.get_tick_space`), fewer where their labels would come
+    within a label height of each other. Steps are 1, 2 or 5 times a power of
+    ten, so a label needs no more decimals than its step: 5 kb steps read
+    118.170, 118.175 where base pairs read 118,170,000, 118,175,000.
+    """
     from matplotlib.ticker import MaxNLocator
 
-    # AutoLocator is MaxNLocator(nbins="auto"), which allows one tick per three
-    # label heights of axis, from 1 to 9 (XAxis.get_tick_space).
-    nbins = int(np.clip(np.floor(panel_pt / (3 * label_size)), 1, 9))
-    ticks = MaxNLocator(nbins=nbins, steps=[1, 2, 2.5, 5, 10]).tick_values(start, end)
-    return ticks[(ticks >= start) & (ticks <= end)]
+    most = int(np.clip(np.floor(panel_pt / (3 * label_size)), 1, 9))
+    for nbins in range(most, 0, -1):
+        ticks = MaxNLocator(nbins=nbins, steps=[1, 2, 5, 10]).tick_values(start, end)
+        ticks = ticks[(ticks >= start) & (ticks <= end)]
+        decimals = _mb_decimals(ticks)
+        if len(ticks) < 2:
+            break
+        widest = max(_text_width(f"{t / 1e6:.{decimals}f}", label_size) for t in ticks)
+        if np.diff(ticks).min() / (end - start) * panel_pt >= widest + label_size:
+            break
+    return ticks, decimals
+
+
+def _mb_decimals(ticks: np.ndarray) -> int:
+    """The fewest decimals that write every tick, in Mb, exactly."""
+    for decimals in range(7):
+        if all(abs(round(t / 1e6, decimals) * 1e6 - t) < 0.5 for t in ticks):
+            return decimals
+    return 6
 
 
 def _panel_heights(free: float, weights: Sequence[float], minimum: Sequence[float]) -> list[float]:
@@ -1117,10 +1138,11 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
     # where saving at the figure's size would cut it: keep every label a margin
     # inside, narrowing the panel, which may thin the ticks in turn.
     x_ticks = None
-    while x_ticks is None or not np.array_equal(x_ticks, _x_ticks(start, end, panel_pt, small_size)):
-        x_ticks = _x_ticks(start, end, panel_pt, small_size)
+    while x_ticks is None or not np.array_equal(x_ticks, _x_axis(start, end, panel_pt, small_size)[0]):
+        x_ticks, decimals = _x_axis(start, end, panel_pt, small_size)
         for t in x_ticks[x_ticks > start]:
-            room = width_pt - margin - left_pt - _text_width(f"{t:,.0f}", small_size) / 2
+            label = _text_width(f"{t / 1e6:.{decimals}f}", small_size)
+            room = width_pt - margin - left_pt - label / 2
             panel_pt = min(panel_pt, room * (end - start) / (t - start))
     if panel_pt < 72:
         raise ValueError(
@@ -1331,6 +1353,7 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
     last.tick_params(axis="x", bottom=True, labelbottom=True, length=tick_len, width=axis_lw,
                      labelsize=small_size, labelcolor=grey30, pad=2.2 * k_size)
     last.xaxis.set_major_locator(matplotlib.ticker.FixedLocator(x_ticks))
-    last.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
-    last.set_xlabel(f"{chrom} position (bp)", fontsize=title_size, labelpad=2.75 * k_size)
+    last.xaxis.set_major_formatter(
+        matplotlib.ticker.FuncFormatter(lambda v, _: f"{v / 1e6:.{decimals}f}"))
+    last.set_xlabel(f"{chrom} position (Mb)", fontsize=title_size, labelpad=2.75 * k_size)
     return fig
