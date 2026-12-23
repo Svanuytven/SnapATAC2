@@ -63,6 +63,35 @@ Two consequences:
   0.205378. Real sequence; a run on random sequence gives about 0.25 each, so
   this is a quick way to tell the two apart.
 
+## Co-accessibility files from `06_coaccessibility.R` (23 December 2026)
+
+`coaccessibility/lsi.tsv`, `groups.tsv` and `pairs.tsv` come from `06_coaccessibility.R`, run
+on the work directory of `02` with ArchR 1.0.3 and R 4.5.3. `addIterativeLSI` refuses PBSmall's
+1,744 peaks (it needs more than 1,000 variable features, and fewer than half of all features),
+so the embedding is ArchR's own `.computeLSI` on the Arrow file's peak matrix: LSI method 2,
+30 dimensions, seed 1. Its first dimension correlates 0.97 with log10(nFrags + 1), and
+`getReducedDims` drops it as it would for any LSI. `addCoAccessibility(k = 20, seed = 1)` kept
+122 of its 500 groups; with the default k = 100, the 127 cells leave one group and ArchR stops.
+The script's check passed: correlations recomputed in R from the exported groups equal ArchR's
+to 4.3e-15 for all 10,056 rows, which are 5,028 pairs that ArchR lists twice and `pairs.tsv`
+once.
+
+## Peak-to-gene files from `07_peak_to_gene.R` (23 December 2026)
+
+`peak_to_gene/` comes from `07_peak_to_gene.R`, run on the work directory of `02` with ArchR
+1.0.3 and R 4.5.3, on a copy of the Arrow file. PBSmall has no RNA, so the expression is
+synthetic: Poisson counts for the 2,454 genes of `hg19test2` with a unique symbol, whose mean
+depends on the cell type in the barcode and a size factor per cell (seed 1). Each gene's range
+is its strand-aware TSS, one base wide, so that ArchR, which anchors a gene at the start of its
+range (`R/IntegrativeAnalysis.R`, line 1158), pairs the same peaks and genes as a strand-aware
+port. `addPeak2GeneLinks(k = 20, seed = 1)` used the LSI and groups of `06` (`lsi.tsv` and
+`groups.tsv` are identical to `coaccessibility/`'s) and tested 17,940 pairs, 18 of them without
+a correlation (a constant peak or gene). The script's checks passed: correlations recomputed in R
+from the exported groups, with each cell's counts divided by its total and multiplied by 10^4
+first, equal ArchR's to 2.1e-15; the variance quantiles equal ArchR's exactly; and the pairs are
+exactly the peak and gene pairs whose peak centre lies within 250 kb of the TSS. All 691 pairs at
+r >= 0.45 pass ArchR's FDR of 1e-4.
+
 ## Motif files from `04_motif_matching.R` (23 December 2026)
 
 `motifs/peak_sequences.fa.gz`, `motifmatchr_fixed_counts.tsv` and
