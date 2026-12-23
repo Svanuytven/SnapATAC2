@@ -76,6 +76,7 @@ Motif analysis
    tl.background_peaks
    tl.chromvar
    tl.variable_motifs
+   tl.tf_regulators
 
 Network analysis (beta)
 ~~~~~~~~~~~~~~~~~~~~~~~

@@ -92,6 +92,23 @@ first, equal ArchR's to 2.1e-15; the variance quantiles equal ArchR's exactly; a
 exactly the peak and gene pairs whose peak centre lies within 250 kb of the TSS. All 691 pairs at
 r >= 0.45 pass ArchR's FDR of 1e-4.
 
+## TF regulator files from `08_tf_regulators.R` (23 December 2026)
+
+`tf_regulators/` comes from `08_tf_regulators.R`, run on the work directory of `02` with ArchR
+1.0.3 and R 4.5.3, on a copy of the Arrow file. It builds `07`'s project, LSI and synthetic
+expression with the same seeds and runs `correlateMatrices(useMatrix1 = "GeneExpressionMatrix",
+useMatrix2 = "MotifMatrix", k = 20, seed = 1)`, which kept the same 122 groups as `06` and `07`
+and tested 66 gene-motif pairs of 61 motifs: the MotifMatrix's z-scores, ArchR's
+`chromvar/z.tsv`. The book's maxDelta comes from `getGroupSE` over the cell types in the
+barcodes. The script's checks passed: correlations recomputed in R from the repeated groups,
+each group's mean NormCounts logged against its mean z, equal ArchR's to 5.6e-16, and maxDelta
+equals the range of the cell types' mean z exactly. ArchR's names, upper-cased and cut at "_"
+and "-", paired 5 motifs with an antisense gene as well as their factor's (PAX6-AS1, WT1-AS,
+PGR-AS1, NR2F1-AS1, SMAD5-AS1); the book's table, which keeps each motif's pair of highest |r|,
+kept WT1-AS and SMAD5-AS1. Its rule calls 2 regulators, MYOD1 and ALX4, with or without
+`padj < 0.01`. The expression is synthetic, so the correlations say nothing about these
+factors' biology.
+
 ## Motif files from `04_motif_matching.R` (23 December 2026)
 
 `motifs/peak_sequences.fa.gz`, `motifmatchr_fixed_counts.tsv` and

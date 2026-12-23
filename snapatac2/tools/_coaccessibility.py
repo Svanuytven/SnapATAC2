@@ -672,12 +672,16 @@ def _peak_positions(names: list[str]) -> tuple[np.ndarray, np.ndarray, list[str]
 
 
 def _cell_groups(
-    adata, use_rep, use_dims, max_depth_correlation, k, max_groups, max_overlap, seed, n_jobs
+    adata, use_rep, use_dims, max_depth_correlation, k, max_groups, max_overlap, seed, n_jobs,
+    depth=None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The kept groups of cells, groups x k, and the dimensions of the embedding used."""
+    """The kept groups of cells, groups x k, and the dimensions of the embedding used.
+
+    `depth`, each cell's depth for `max_depth_correlation`, defaults to `_depth(adata)`.
+    """
     embedding, dims = _embedding(adata, use_rep, use_dims)
     if max_depth_correlation is not None:
-        depth = _depth(adata)
+        depth = _depth(adata) if depth is None else depth
         r = _depth_correlations(embedding, depth)
         keep = ~(np.abs(r) > max_depth_correlation)
         if not keep.any():
@@ -698,7 +702,7 @@ def _cell_groups(
     if len(groups) < 3:
         raise ValueError(
             f"Only {len(groups)} group(s) of k = {k} cells overlap by at most "
-            f"{max_overlap:.0%}; at least 3 are needed to correlate peaks. Lower k "
+            f"{max_overlap:.0%}; at least 3 are needed for a correlation. Lower k "
             "(ArchR's example takes k = 20 for its 127 test cells) or raise "
             "max_overlap."
         )
