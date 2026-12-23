@@ -180,6 +180,18 @@ def test_motif_row_from_enrichment_results(tmp_path, caplog):
     fig = snap.pl.browser_tracks(adata, REGION, groupby="grp", groups=["A", "B"],
                                  motif_hits=table, motifs=enrichment)
     assert _row_names(_motif_axis(fig)) == ["m3", "m1", "m2", "m5"]
+    # n_motifs per group: A brings m3, B m1; with 5, A brings all four of its own at
+    # adjusted p <= 0.05 with a hit (m4's is 0.06), B adds m5.
+    for n, rows in [(1, ["m3", "m1"]), (5, ["m3", "m1", "m2", "m6", "m5"])]:
+        fig = snap.pl.browser_tracks(adata, REGION, groupby="grp", groups=["A", "B"],
+                                     motif_hits=table, motifs=enrichment, n_motifs=n)
+        assert _row_names(_motif_axis(fig)) == rows
+    # One table, as for a peak set of one's own: ranked by itself, whatever is shown.
+    for one in (enrichment["A"], enrichment["A"].to_pandas()):
+        for n, rows in [(3, ["m3", "m1", "m2"]), (2, ["m3", "m1"])]:
+            fig = snap.pl.browser_tracks(adata, REGION, groupby="grp", groups=["C"],
+                                         motif_hits=table, motifs=one, n_motifs=n)
+            assert _row_names(_motif_axis(fig)) == rows
     # Group C has no results; without any shown group, no row and a warning.
     with caplog.at_level(logging.WARNING):
         fig = snap.pl.browser_tracks(adata, REGION, groupby="grp", groups=["C"],
@@ -278,8 +290,11 @@ def test_motif_arguments_are_checked(tmp_path):
     with pytest.raises(TypeError, match="motif_hits must be"):
         snap.pl.browser_tracks(adata, REGION, groupby="grp", motif_hits=3, motifs=["m1"])
     for frame in (pl.DataFrame({"id": ["m1"]}), pd.DataFrame({"id": ["m1"]})):
-        with pytest.raises(TypeError, match="not a table"):
+        with pytest.raises(ValueError, match="no p-value, adjusted p-value"):
             snap.pl.browser_tracks(adata, REGION, groupby="grp", motif_hits=table, motifs=frame)
+    with pytest.raises(ValueError, match="n_motifs must be at least 1"):
+        snap.pl.browser_tracks(adata, REGION, groupby="grp", motif_hits=table,
+                               motifs={"A": pl.DataFrame({"id": ["m1"]})}, n_motifs=0)
     fasta = tmp_path / "genome.fa"
     fasta.write_text("".join(f">{c}\n{'ACGT' * (n // 4)}\n" for c, n in CHROM_SIZES.items()))
     no_file = snap.tl.match_motifs(["chr1:1000-1100"], [_sharp("x", "ACGTAC")], fasta)

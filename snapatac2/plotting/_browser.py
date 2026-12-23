@@ -33,9 +33,8 @@ _HEIGHTS = (10, 3, 1, 1)
 # cut-off, to black, at its best possible score.
 _MOTIF_LIGHT = 0.3
 
-# With enrichment results, each shown group brings at most this many motifs at an
-# adjusted p-value at most `_MOTIF_FDR`, among those with a hit in the region.
-_MOTIFS_PER_GROUP = 3
+# With enrichment results, motifs are drawn at an adjusted p-value at most this,
+# among those with a hit in the region.
 _MOTIF_FDR = 0.05
 
 # A smoothed track is drawn from at most this many points per group.
@@ -536,38 +535,53 @@ def _short_float(value: float) -> str:
     return f"{mantissa}e{int(exponent)}"
 
 
-def _enriched_motifs(enrichment, show, matched) -> list[str]:
-    """For each shown group with results, its motifs at adjusted p <= 0.05 among those
-    in `matched`, the motifs with a hit in the region, smallest p first, at most three;
-    repeats merged, in order of first appearance."""
+def _top_motifs(table, matched, n: int) -> list[str]:
+    """A table of enrichment results' motifs at adjusted p <= 0.05 among those in
+    `matched`, the motifs with a hit in the region, smallest p first, at most `n`."""
     import polars as pl
 
-    present = [g for g in show if g in enrichment]
-    if not present:
-        logging.warning(
-            "The enrichment results hold none of the groups shown, so no motif row is drawn."
+    if not isinstance(table, pl.DataFrame):
+        table = pl.from_pandas(table)
+    missing = [c for c in ("id", "p-value", "adjusted p-value") if c not in table.columns]
+    if missing:
+        raise ValueError(
+            "A table of enrichment results needs the columns of tl.region_enrichment's; "
+            f"this one has no {', '.join(missing)}."
         )
-        return []
-    chosen = []
-    for g in present:
-        table = enrichment[g]
-        if not isinstance(table, pl.DataFrame):
-            table = pl.from_pandas(table)
-        top = (
-            table.filter(
-                (pl.col("adjusted p-value") <= _MOTIF_FDR)
-                & pl.col("id").cast(pl.String).is_in(sorted(matched))
+    top = (
+        table.filter(
+            (pl.col("adjusted p-value") <= _MOTIF_FDR)
+            & pl.col("id").cast(pl.String).is_in(sorted(matched))
+        )
+        .sort(["p-value", "id"])
+        .get_column("id")
+        .head(n)
+        .to_list()
+    )
+    return [str(m) for m in top]
+
+
+def _enriched_motifs(enrichment, show, matched, n: int) -> list[str]:
+    """The top motifs of one table of enrichment results, or of each shown group's
+    table in the dict of them, repeats merged in order of first appearance."""
+    import pandas as pd
+    import polars as pl
+
+    if isinstance(enrichment, (pd.DataFrame, pl.DataFrame)):
+        chosen = _top_motifs(enrichment, matched, n)
+    else:
+        present = [g for g in show if g in enrichment]
+        if not present:
+            logging.warning(
+                "The enrichment results hold none of the groups shown, so no motif row "
+                "is drawn."
             )
-            .sort(["p-value", "id"])
-            .get_column("id")
-            .head(_MOTIFS_PER_GROUP)
-            .to_list()
-        )
-        chosen += [str(m) for m in top]
+            return []
+        chosen = [m for g in present for m in _top_motifs(enrichment[g], matched, n)]
     if not chosen:
         logging.warning(
-            "No motif at an adjusted p-value of at most %s in the groups shown has a hit "
-            "in the region, so no motif row is drawn.", _MOTIF_FDR,
+            "No motif at an adjusted p-value of at most %s in the enrichment results "
+            "has a hit in the region, so no motif row is drawn.", _MOTIF_FDR,
         )
     return list(dict.fromkeys(chosen))
 
@@ -600,7 +614,7 @@ def _motif_table(motif_hits):
     )
 
 
-def _motif_rows(motif_hits, motifs, chrom: str, start: int, end: int, show):
+def _motif_rows(motif_hits, motifs, n_motifs: int, chrom: str, start: int, end: int, show):
     """The motif rows to draw, top to bottom, as (label, hit centres, forward strand,
     shade from 0 at the cut-off to 1 at the best score), and the panel's note."""
     from collections.abc import Mapping
@@ -617,17 +631,14 @@ def _motif_rows(motif_hits, motifs, chrom: str, start: int, end: int, show):
             "motif_hits needs motifs: motif ids or names, or the result of "
             "tl.region_enrichment."
         )
-    if isinstance(motifs, (pd.DataFrame, pl.DataFrame)):
-        raise TypeError(
-            "motifs takes motif ids or names, or the dict tl.region_enrichment returns, "
-            "not a table."
-        )
+    if n_motifs < 1:
+        raise ValueError(f"n_motifs must be at least 1, not {n_motifs}.")
     source, var, pvalue = _motif_table(motif_hits)
     frame = pl.scan_parquet(source) if isinstance(source, Path) else source.lazy()
     in_view = (pl.col("chrom") == chrom) & (pl.col("start") < end) & (pl.col("end") > start)
 
     # A pandas Series of ids has `keys` too, but is a list of motifs.
-    enriched = isinstance(motifs, Mapping) or (
+    enriched = isinstance(motifs, (Mapping, pd.DataFrame, pl.DataFrame)) or (
         hasattr(motifs, "keys") and not isinstance(motifs, pd.Series)
     )
     if not enriched:
@@ -665,7 +676,9 @@ def _motif_rows(motif_hits, motifs, chrom: str, start: int, end: int, show):
     centre = (pl.col("start") + pl.col("end")) / 2
     hits = hits.filter((centre >= start) & (centre <= end))
     if enriched:
-        chosen = _enriched_motifs(motifs, show, set(hits.get_column("motif").to_list()))
+        chosen = _enriched_motifs(
+            motifs, show, set(hits.get_column("motif").to_list()), n_motifs
+        )
         if not chosen:
             return [], None
     labels = {m: m for m in chosen}
@@ -716,6 +729,7 @@ def browser_tracks(
     highlight: Sequence | None = None,
     motif_hits=None,
     motifs=None,
+    n_motifs: int = 3,
     bin_size: int = 100,
     normalize: Literal["cpm", "tss"] | None = "cpm",
     ylim: float | tuple[float, float] | None = 0.999,
@@ -852,16 +866,22 @@ def browser_tracks(
         read. None draws no motif row.
     motifs
         Which motifs to draw, one row each, with `motif_hits`: motif ids or factor
-        names (a name draws every motif of that factor), or the result of
-        :func:`~snapatac2.tl.region_enrichment`, which draws, for each group shown,
-        up to 3 of its motifs at an adjusted p-value of at most 0.05 that have a hit
-        in the region, smallest p-value first, each motif once. A motif named here
-        keeps its row even without a hit in the region, as ArchR keeps an empty
-        feature set's row. A row is named after its factor, or its id where
-        two rows share a factor. Each hit is a triangle at its centre pointing
-        along its strand, shaded from light at the motif's cut-off to black at its
-        best possible score; for a table or a path, from the lowest to the highest
-        score drawn of that motif.
+        names (a name draws every motif of that factor), the dict that
+        :func:`~snapatac2.tl.region_enrichment` returns, or one table of it. The
+        dict draws, for each group shown, up to `n_motifs` of its motifs at an
+        adjusted p-value of at most 0.05 that have a hit in the region, smallest
+        p-value first, each motif once. One table draws up to `n_motifs` of its own
+        in the same way, whatever groups are shown, as for the enrichment of a peak
+        set of your own. A motif named here keeps its row even without a hit in the
+        region, as ArchR keeps an empty feature set's row. A row is named after its
+        factor, or its id where two rows share a factor. Each hit is a triangle at
+        its centre pointing along its strand, shaded from light at the motif's
+        cut-off to black at its best possible score; for a table or a path, from the
+        lowest to the highest score drawn of that motif.
+    n_motifs
+        With enrichment results as `motifs`, at most this many motifs from each
+        table: per group shown for the dict, in all for one table. Not used for
+        motifs named in `motifs`.
     bin_size
         Width in base pairs over which insertions are summed: a window sliding
         along the region with ``style="signac"`` (Signac's `window`), fixed
@@ -949,7 +969,7 @@ def browser_tracks(
         heights = (*heights, _HEIGHTS[3])
     if len(heights) != 4:
         raise ValueError(f"height_ratios takes 3 or 4 values, not {len(heights)}.")
-    motif_rows, motif_note = _motif_rows(motif_hits, motifs, chrom, start, end, show)
+    motif_rows, motif_note = _motif_rows(motif_hits, motifs, n_motifs, chrom, start, end, show)
 
     counting = dict(tracks=tracks, normalize=normalize, max_cells=max_cells, seed=seed)
     if style == "signac":
