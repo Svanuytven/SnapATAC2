@@ -41,6 +41,17 @@ _MOTIF_FDR = 0.05
 # A smoothed track is drawn from at most this many points per group.
 _MAX_POINTS = 4000
 
+# The expression column's width, as a share of the tracks'. Signac's `CoveragePlot`
+# gives it a tenth (`widths <- c(10, length(features))`).
+_EXPRESSION_WIDTH = 1 / 8
+
+# Cells of `expression` read at a time.
+_EXPRESSION_CHUNK = 2000
+
+# ggplot2's `geom_violin`: the density at 512 points, outlined in grey20.
+_VIOLIN_POINTS = 512
+_VIOLIN_LINE = "#333333"
+
 # Signac's `LinkPlot` (`R/visualization.R`, line 2249) colours links with
 # `scale_color_gradient2(low = "red", mid = "grey", high = "blue")` (line 2320)
 # and draws them from a baseline in R's "grey".
@@ -930,6 +941,163 @@ def _correlation_label(value: float) -> str:
     return f"{value:g}".replace("-", "\u2212")
 
 
+def _expression_values(expression, expression_gene, gene, adata, labels, show):
+    """The values of each group in `show`, in its order, for the violins, and the
+    name drawn over them with whether it names a gene; None without `expression`.
+
+    Cells are matched to `adata` by name. Those with no group, or in no group
+    drawn, and a Series' missing values are left out.
+    """
+    import pandas as pd
+
+    if expression is None:
+        if expression_gene is not None:
+            raise ValueError("expression_gene needs expression, the cells to draw it from.")
+        return None
+    if isinstance(expression, pd.Series):
+        try:
+            values = np.asarray(expression, dtype=np.float64)
+        except (TypeError, ValueError):
+            raise TypeError("A Series given as expression must hold numbers.") from None
+        if np.isinf(values).any():
+            raise ValueError("expression holds infinite values.")
+        cells = expression.index
+        if expression_gene is not None:
+            title, italic = str(expression_gene), True
+        else:
+            title, italic = (None if expression.name is None else str(expression.name)), False
+    elif hasattr(expression, "chunked_X") and hasattr(expression, "var_names"):
+        target = expression_gene if expression_gene is not None else gene
+        if target is None:
+            raise ValueError(
+                "expression needs expression_gene, or gene, to choose the gene to draw."
+            )
+        column, title = _var_column(expression.var_names, str(target))
+        values, italic = _log2_normalized(expression, column), True
+        cells = expression.obs_names
+    else:
+        raise TypeError(
+            "expression must be an AnnData, backed AnnData or AnnDataSet of counts, or a "
+            f"pandas Series of one value per cell, not {type(expression).__name__}."
+        )
+
+    names = pd.Index(np.asarray(adata.obs_names, dtype=object))
+    cells = pd.Index(np.asarray(cells, dtype=object))
+    for what, index in (("adata", names), ("expression", cells)):
+        if not index.is_unique:
+            raise ValueError(f"{what} repeats cell names, so expression cannot be matched to "
+                             "the cells of adata, which is done by name.")
+    where = names.get_indexer(cells)
+    if not (where >= 0).any():
+        raise ValueError(
+            "No cell of expression is in adata: they are matched by name, such as "
+            f"{names[0]!r} in adata and {cells[0]!r} in expression."
+        )
+    keep = (where >= 0) & ~np.isnan(values)
+    group = labels[where[keep]]
+    values = values[keep]
+    return [values[group == g] for g in show], title, italic
+
+
+def _var_column(var_names, gene: str) -> tuple[int, str]:
+    """The column of `gene` among `var_names`, and its name there: matched as given,
+    or else whatever its case, as `gene` is matched in the annotation."""
+    names = np.asarray(var_names, dtype=object).astype(str)
+    hits = np.flatnonzero(names == gene)
+    if hits.size == 0:
+        hits = np.flatnonzero(np.char.lower(names) == gene.lower())
+    if hits.size == 0:
+        raise ValueError(f"expression has no gene named {gene!r} in its var_names.")
+    if hits.size > 1:
+        raise ValueError(
+            f"expression has {hits.size} genes named {gene!r} in its var_names "
+            f"({', '.join(names[hits][:5])}): give one as expression_gene."
+        )
+    return int(hits[0]), str(names[hits[0]])
+
+
+def _log2_normalized(adata, column: int) -> np.ndarray:
+    """log2(10^4 x count / total + 1) of one gene in each cell, the total over
+    every gene, read in chunks of cells.
+
+    ArchR's browser draws log2(x + 1) (`R/ArchRBrowser.R`, line 842) of its gene
+    expression matrix, which holds each cell's counts scaled to a total of 10^4
+    (`R/MatrixGeneExpression.R`, line 268). A cell with no counts gets 0.
+    """
+    import scipy.sparse as sp
+    from anndata import AnnData
+
+    if isinstance(adata, AnnData) and adata.X is None:
+        raise ValueError("expression.X is empty: pass a cell by gene count matrix.")
+    out = np.empty(adata.n_obs, dtype=np.float64)
+    for chunk, start, end in adata.chunked_X(_EXPRESSION_CHUNK):
+        csr = sp.csr_matrix(chunk)
+        if not (np.isfinite(csr.data).all() and (csr.data >= 0).all()):
+            raise ValueError("expression must hold counts, which are finite and non-negative.")
+        total = np.asarray(csr.sum(axis=1, dtype=np.float64)).ravel()
+        count = csr[:, column].toarray().ravel().astype(np.float64)
+        scale = np.divide(1e4, total, out=np.zeros_like(total), where=total > 0)
+        out[start:end] = np.log2(count * scale + 1)
+    return out
+
+
+def _bw_nrd0(x: np.ndarray) -> float:
+    """R's `bw.nrd0`, the bandwidth of ggplot2's `geom_violin`: 0.9 times the
+    smaller of the standard deviation and the interquartile range / 1.34, times
+    n^(-1/5); the standard deviation where that is 0, then |x[0]|, then 1."""
+    hi = float(np.std(x, ddof=1))
+    q75, q25 = np.percentile(x, [75, 25])
+    lo = min(hi, float(q75 - q25) / 1.34)
+    if not lo:
+        lo = hi or abs(float(x[0])) or 1.0
+    return 0.9 * lo * x.size ** -0.2
+
+
+def _violin_outline(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """ggplot2's violin of `values` (`stat_ydensity`): a Gaussian kernel density at
+    R's `bw.nrd0`, at 512 points from the lowest value to the highest
+    (`trim = TRUE`), as half-widths scaled to 1 at the peak. Signac draws each
+    group in a facet of its own, so each violin is scaled alone."""
+    x = np.asarray(values, dtype=np.float64)
+    bw = _bw_nrd0(x)
+    grid = np.linspace(x.min(), x.max(), _VIOLIN_POINTS)
+    # Counts give few distinct values, so each is summed once, weighted.
+    centres, weights = np.unique(x, return_counts=True)
+    density = np.zeros_like(grid)
+    for i in range(0, centres.size, 1024):
+        z = (grid[:, None] - centres[None, i:i + 1024]) / bw
+        density += np.exp(-0.5 * z * z) @ weights[i:i + 1024]
+    return grid, density / density.max()
+
+
+def _value_breaks(lo: float, hi: float, limits: tuple[float, float], length_pt: float,
+                  size: float) -> tuple[np.ndarray, list[str]]:
+    """About five round breaks from `lo` to `hi` on an axis `length_pt` long that
+    spans `limits`, fewer where their labels would come within half a label of
+    each other, labelled with the decimals the finest needs, as R's `format`."""
+    from matplotlib.ticker import MaxNLocator
+
+    if hi <= lo:
+        return np.array([lo]), [_number_label(lo, 0)]
+    per_pt = length_pt / (limits[1] - limits[0])
+    for nbins in range(5, 0, -1):
+        ticks = MaxNLocator(nbins=nbins, steps=[1, 2, 2.5, 5, 10]).tick_values(lo, hi)
+        ticks = ticks[(ticks >= lo - 1e-9 * (hi - lo)) & (ticks <= hi + 1e-9 * (hi - lo))] + 0.0
+        decimals = next((d for d in range(7) if np.allclose(np.round(ticks, d), ticks,
+                                                            rtol=0, atol=1e-9 * (hi - lo))), 6)
+        labels = [_number_label(t, decimals) for t in ticks]
+        if len(ticks) < 2:
+            break
+        widest = max(_text_width(label, size) for label in labels)
+        if np.diff(ticks).min() * per_pt >= widest + 0.5 * size:
+            break
+    return ticks, labels
+
+
+def _number_label(value: float, decimals: int) -> str:
+    return f"{value + 0.0:.{decimals}f}".replace("-", "\u2212")
+
+
 _UNITS = {
     "cpm": "Insertions per million",
     "tss": "Insertions per 10$^4$ TSS insertions",
@@ -956,6 +1124,8 @@ def browser_tracks(
     links=None,
     min_link_correlation: float = 0.5,
     linked_to: str | None = None,
+    expression=None,
+    expression_gene: str | None = None,
     bin_size: int = 100,
     normalize: Literal["cpm", "tss"] | None = "cpm",
     ylim: float | tuple[float, float] | None = 0.999,
@@ -973,9 +1143,10 @@ def browser_tracks(
     Tn5 insertion coverage of each group on one shared scale, with genes and
     called peaks under it, as ArchR's `plotBrowserTrack` and Signac's
     `CoveragePlot` draw it, and optionally a row of motif matches per motif under
-    the peaks and the links between peaks, or from peaks to genes, as arcs at
-    the bottom. The figure is Matplotlib's, and a PDF keeps its text editable.
-    Install ``matplotlib`` before calling it.
+    the peaks, the links between peaks, or from peaks to genes, as arcs at the
+    bottom, and a gene's expression in each group as violins beside the coverage.
+    The figure is Matplotlib's, and a PDF keeps its text editable. Install
+    ``matplotlib`` before calling it.
 
     The layout is Signac's whatever the `style`: filled coverage in panels that
     touch, group names in strips on the left, the shared range in the axis
@@ -1019,6 +1190,12 @@ def browser_tracks(
       ellipse that gets deeper the longer the link, coloured from grey to black
       over the range of every loop given. Links here are Signac's arcs, all of
       one depth, and their colour scale is fixed, as described below.
+    - With `useMatrix`, ArchR draws a gene's expression beside its tracks as
+      ridges, one per group (`.combinedFeaturePlot`, line 2066). Here they are
+      violins, as Signac draws them, of the same values: log2(10^4 x count /
+      total + 1) in each cell, ArchR's `log2Norm` of its gene expression matrix,
+      except that the total is over every gene of `expression`, where ArchR
+      leaves out the genes on chrM and chrY (`excludeChr`).
 
     Differences from Signac
     -----------------------
@@ -1048,6 +1225,13 @@ def browser_tracks(
       -1, grey at 0 and blue at 1, interpolated in CIELAB as ggplot2 does, so
       figures of different regions compare directly. The colour bar shows the
       scale from 0, or the lowest correlation drawn, to 1.
+    - Signac's `ExpressionPlot` draws the assay's `data` layer, which Seurat's
+      `NormalizeData` fills with ln(10^4 x count / total + 1); the values here
+      are ArchR's, in log2. Signac's column is a tenth as wide as the tracks,
+      and its violins sit in facets 5.5 pt apart over the height of the
+      coverage, so they line up only roughly with its rows. Here the column is
+      an eighth as wide, each violin is centred on its coverage row, and the
+      gene's name over them is set in italics.
 
     Anti-Patterns
     -------------
@@ -1062,6 +1246,8 @@ def browser_tracks(
       most pairs at r >= 0.5 are no more correlated than random pairs on other
       chromosomes. Filter the table on its `fdr` column to draw only the links
       that pass.
+    - Do NOT pass normalized expression as an AnnData: it is read as counts and
+      normalized again. Pass the values as a Series instead.
     - Do NOT normalize stored `tracks` by TSS unless
       :func:`~snapatac2.ex.pseudobulk_coverage` was given the same `groupby` as
       here. The TSS insertions are summed over this `groupby`'s cells, while a
@@ -1132,8 +1318,9 @@ def browser_tracks(
         table of :func:`~snapatac2.tl.co_accessibility`, each pair between its
         peaks' centres, or of :func:`~snapatac2.tl.link_peaks_to_genes` or
         :func:`~snapatac2.tl.peak_to_gene_links`, each linked peak from its centre
-        to the gene's TSS. Promoter rows sit on the TSS and are not drawn. A link is drawn when both of its ends are in
-        view and its correlation is at least `min_link_correlation`. Its colour
+        to the gene's TSS. Promoter rows sit on the TSS and are not drawn. A link
+        is drawn when both of its ends are in view and its correlation is at
+        least `min_link_correlation`. Its colour
         gives its correlation, from red at -1 through grey at 0 to blue at 1, and
         the strongest link is drawn on top. None draws no links.
     min_link_correlation
@@ -1147,6 +1334,24 @@ def browser_tracks(
         the table has them (:func:`~snapatac2.tl.peak_to_gene_links` has none).
         With enrichment results as `motifs`, a motif then needs a hit in a linked
         peak to be picked. The name matches whatever its case, as `gene` does.
+    expression
+        Expression to draw beside the coverage, as one violin per group in the
+        group's colour, centred on its coverage row: an AnnData, backed AnnData
+        or AnnDataSet of RNA counts, of which `expression_gene` is drawn as
+        log2(10^4 x count / total + 1) in each cell, the total over every gene;
+        or a pandas Series of one value per cell, indexed by cell name, drawn as
+        given. Cells are matched to `adata` by name, and every cell of a group
+        found in `expression` is drawn, whatever `max_cells`; a group with fewer
+        than two gets no violin. Each violin is ggplot2's: a Gaussian kernel
+        density at R's `bw.nrd0` bandwidth, from the group's lowest value to its
+        highest, as wide at its peak as its row allows. The axis under them
+        starts at 0, or at the lowest value if that is below 0. None draws no
+        expression.
+    expression_gene
+        The gene of `expression` to draw: a name in its `var_names`, matched
+        whatever its case, as `gene` is, and set in italics over the violins.
+        Default: `gene`. With a Series, the name to set over the violins, in
+        italics; without it, the Series' own name is set upright.
     bin_size
         Width in base pairs over which insertions are summed: a window sliding
         along the region with ``style="signac"`` (Signac's `window`), fixed
@@ -1233,6 +1438,19 @@ def browser_tracks(
     ...     adata, gene="CD3E", groupby="cell_type", tracks=tracks, genes=snap.genome.hg38,
     ...     links=links, linked_to="CD3E", motif_hits=hits, motifs="RUNX3",
     ... )
+
+    CD3E's expression in each group beside its coverage, from the RNA counts of
+    the same cells, as a multiome experiment gives them:
+
+    >>> rna = snap.read(snap.datasets.pbmc10k_multiome(modality="RNA"), backed=None)
+    >>> atac = snap.pp.import_fragments(
+    ...     snap.datasets.pbmc10k_multiome(modality="ATAC", type="fragment"), snap.genome.hg38,
+    ...     file="atac.h5ad", whitelist=rna.obs_names, sorted_by_barcode=False,
+    ... )
+    >>> atac.obs["cell_type"] = rna.obs["cell_type"].loc[atac.obs_names].tolist()
+    >>> fig = snap.pl.browser_tracks(
+    ...     atac, gene="CD3E", groupby="cell_type", genes=snap.genome.hg38, expression=rna,
+    ... )
     """
     import matplotlib
 
@@ -1279,6 +1497,15 @@ def browser_tracks(
         motif_hits, motifs, n_motifs, chrom, start, end, show, within=linked,
         linked_to=linked_name,
     )
+    # Before the coverage, which can take a while, so a mismatch is found early.
+    violins = _expression_values(expression, expression_gene, gene, adata, labels, show)
+    if violins is not None:
+        few = [g for g, v in zip(show, violins[0]) if v.size < 2]
+        if few:
+            logging.warning(
+                "No violin for %s: fewer than two of its cells are in expression.",
+                ", ".join(few),
+            )
 
     counting = dict(tracks=tracks, normalize=normalize, max_cells=max_cells, seed=seed)
     if style == "signac":
@@ -1299,7 +1526,7 @@ def browser_tracks(
         heights=heights,
         highlights=_highlights(highlight, chrom, start, end),
         motif_rows=motif_rows, motif_note=motif_note, link_arcs=link_arcs,
-        font_size=float(font_size), figsize=(float(figsize[0]), figsize[1]),
+        violins=violins, font_size=float(font_size), figsize=(float(figsize[0]), figsize[1]),
     )
 
     if out_file is not None:
@@ -1362,7 +1589,7 @@ def _panel_heights(free: float, weights: Sequence[float], minimum: Sequence[floa
 
 def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
           gene_table, exon_table, unit, heights, highlights, motif_rows=(), motif_note=None,
-          link_arcs=None, font_size=11.0, figsize=(7.0, None)):
+          link_arcs=None, violins=None, font_size=11.0, figsize=(7.0, None)):
     """Signac's figure: `CoverageTrack`, `AnnotationPlot` and `PeakPlot` stacked
     by `CombineTracks`, in the `theme_classic` of ggplot2 they are drawn with.
 
@@ -1380,11 +1607,17 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
     Motif rows, which Signac does not draw, go under the peaks, one per motif,
     named in the strip column as the peak sets are. Links go last, as in Signac,
     with their colour bar in the strip column beside them.
+
+    `violins`, from `_expression_values`, adds Signac's expression column right
+    of the tracks: a violin per group, each centred on its coverage row, the
+    x axis under the last and the name over the first. Each violin is a child of
+    its coverage axes, so `fig.axes` holds the same panels with or without them.
     """
     import matplotlib
     import matplotlib.ticker
     from matplotlib.collections import LineCollection, PathCollection
     from matplotlib.figure import Figure
+    from matplotlib.patches import Polygon
     from matplotlib.path import Path as Curve
 
     # theme_classic(base_size = 11): titles 11 pt, axis and strip text 8.8 pt,
@@ -1430,6 +1663,11 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
     strip_pt = 2 * 4.4 * k_size + max(widths)
     left_pt = axis_pt + strip_pt
     panel_pt = width_pt - left_pt - 3 * margin
+    # The expression column, right of the tracks with a margin of each beside
+    # the gap, as patchwork sets two plots side by side.
+    violin_gap = 2 * margin if violins is not None else 0.0
+    if violins is not None:
+        panel_pt = (panel_pt - violin_gap) / (1 + _EXPRESSION_WIDTH)
     # A tick label centred near the panel's right end can reach past the figure,
     # where saving at the figure's size would cut it: keep every label a margin
     # inside, narrowing the panel, which may thin the ticks in turn.
@@ -1448,6 +1686,15 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
     gene_rows, n_gene_rows = _gene_rows(
         gene_table, chrom, start, end, panel_pt / 72, fontsize=gene_size, italic=False
     )
+    violin_left = left_pt + panel_pt + violin_gap
+    violin_pt = panel_pt * _EXPRESSION_WIDTH
+    if violins is not None and not (gene_rows or peak_sets or motif_rows or link_arcs is not None):
+        # The tracks' x axis then runs along the violins', so its labels stop
+        # half a margin short of their column.
+        clear = [left_pt + (t - start) / (end - start) * panel_pt
+                 + _text_width(f"{t / 1e6:.{decimals}f}", small_size) / 2
+                 <= violin_left - margin / 2 for t in x_ticks]
+        x_ticks = x_ticks[np.array(clear, dtype=bool)]
 
     # Top to bottom: the coverage, genes and peaks, 11 pt apart as patchwork
     # stacks plots, then the x axis under the last one.
@@ -1481,13 +1728,15 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
     if link_arcs is not None:
         blocks.append(heights[4])
         minimum.append(least("Links", bar["tall"] if bar else 0))
+    # Room over the coverage for the name over the violins.
+    head_pt = 1.25 * small_size + 0.5 * margin if violins is not None and violins[1] else 0.0
     if figsize[1] is None:
-        height_in = k_size * max(3.0, 0.35 * sum(blocks) + 0.8)
+        height_in = k_size * max(3.0, 0.35 * sum(blocks) + 0.8) + head_pt / 72
     else:
         height_in = figsize[1]
     below_pt = (tick_len + 2.2 * k_size + 1.2 * small_size + 2.75 * k_size
                 + 1.2 * title_size + margin)
-    gaps_pt = margin + below_pt + 2 * margin * (len(blocks) - 1)
+    gaps_pt = margin + head_pt + below_pt + 2 * margin * (len(blocks) - 1)
     free_pt = height_in * 72 - gaps_pt
     if free_pt < sum(minimum):
         if figsize[1] is not None:
@@ -1499,7 +1748,7 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
         free_pt = sum(minimum)
         height_in = (free_pt + gaps_pt) / 72
     height_pt = height_in * 72
-    spans, top = [], margin
+    spans, top = [], margin + head_pt
     for h in _panel_heights(free_pt, blocks, minimum):
         spans.append((top, h))
         top += h + 2 * margin
@@ -1557,6 +1806,54 @@ def _draw(chrom, start, end, show, x, values, tiles, ylim, colours, peak_sets,
         for a, b in highlights:
             ax.axvspan(a, b, color=_SHADE, alpha=0.2, linewidth=0)
     side_title(cov_title, spans[0][0], spans[0][1])
+
+    if violins is not None:
+        groups, name, italic = violins
+        filled = [v for v in groups if v.size]
+        lo = min(0.0, min(float(v.min()) for v in filled)) if filled else 0.0
+        hi = max(float(v.max()) for v in filled) if filled else 0.0
+        # ggplot2 pads the range by 5% at each end, or widens a range of zero
+        # width to 1.
+        limits = (lo - 0.05 * (hi - lo), hi + 0.05 * (hi - lo)) if hi > lo else (lo - 0.5, hi + 0.5)
+        value_size = 8 * k_size  # `ExpressionPlot`'s `axis.text.x = element_text(size = 8)`
+        breaks, break_labels = _value_breaks(lo, hi, limits, violin_pt, value_size)
+        for i, (ax, g, v) in enumerate(zip(axes, show, groups)):
+            top = spans[0][0] + i * facet
+            vax = ax.inset_axes(
+                [violin_left / width_pt, 1 - (top + facet) / height_pt,
+                 violin_pt / width_pt, facet / height_pt],
+                transform=fig.transFigure,
+            )
+            # A discrete y axis of one level: the violin's width of 0.9 over a
+            # range padded by 0.6 either side of it.
+            vax.set_xlim(*limits)
+            vax.set_ylim(-0.6, 0.6)
+            vax.patch.set_visible(False)
+            for spine in vax.spines.values():
+                spine.set_visible(False)
+            vax.tick_params(left=False, labelleft=False, bottom=False, labelbottom=False)
+            if v.size >= 2:
+                grid, width = _violin_outline(v)
+                half = 0.45 * width
+                vax.add_patch(Polygon(
+                    np.column_stack([np.concatenate([grid, grid[::-1]]),
+                                     np.concatenate([half, -half[::-1]])]),
+                    closed=True, facecolor=colours[g], edgecolor=_VIOLIN_LINE,
+                    linewidth=0.25 * gg_line,  # geom_violin(size = 1/4)
+                ))
+        vax.spines["bottom"].set_visible(True)
+        vax.spines["bottom"].set_linewidth(axis_lw)
+        vax.set_xticks(breaks, break_labels)
+        vax.tick_params(axis="x", bottom=True, labelbottom=True, length=tick_len, width=axis_lw,
+                        labelsize=value_size, labelcolor=grey30, pad=2.2 * k_size)
+        if name:
+            # Centred over the column, or kept a margin inside the figure.
+            name_w = _text_width(name, small_size, italic=italic)
+            centre = violin_left + violin_pt / 2
+            right = min(centre + name_w / 2, width_pt - margin)
+            fig.text(right / width_pt, 1 - (spans[0][0] - 0.5 * margin) / height_pt, name,
+                     ha="right", va="bottom", fontsize=small_size, color=grey10,
+                     fontstyle="italic" if italic else "normal")
 
     k, block = len(show), 1
     if gene_rows:
