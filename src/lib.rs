@@ -8,6 +8,7 @@ mod motif;
 mod network;
 mod preprocessing;
 mod utils;
+mod coaccessibility;
 
 use pyanndata;
 use pyo3::{prelude::*, PyResult};
@@ -101,6 +102,10 @@ fn _snapatac2(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(embedding::spectral_embedding, m)?)?;
     m.add_function(wrap_pyfunction!(embedding::multi_spectral_embedding, m)?)?;
     m.add_function(wrap_pyfunction!(embedding::spectral_embedding_nystrom, m)?)?;
+    m.add_function(wrap_pyfunction!(coaccessibility::coaccessibility_seed_cells, m)?)?;
+    m.add_function(wrap_pyfunction!(coaccessibility::coaccessibility_nearest_cells, m)?)?;
+    m.add_function(wrap_pyfunction!(coaccessibility::coaccessibility_non_overlapping, m)?)?;
+    m.add_class::<coaccessibility::CoAccessibilityKernel>()?;
 
     Ok(())
 }
